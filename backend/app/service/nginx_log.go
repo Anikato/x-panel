@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -66,11 +67,7 @@ func (s *NginxLogService) Analyze(ctx context.Context, req dto.NginxLogAnalysisR
 		return nil, buserr.New(constant.ErrNginxNotInstalled)
 	}
 
-	logDir := fmt.Sprintf("%s/sites", nc.GetLogDir())
-	logPath := fmt.Sprintf("%s/%s.access.log", logDir, site.PrimaryDomain)
-	if strings.TrimSpace(site.AccessLogPath) != "" {
-		logPath = strings.TrimSpace(site.AccessLogPath)
-	}
+	logPath := websiteLogPath(site, "access")
 	days := req.Days
 	if days <= 0 {
 		days = 1
@@ -78,10 +75,7 @@ func (s *NginxLogService) Analyze(ctx context.Context, req dto.NginxLogAnalysisR
 	until := time.Now()
 	cutoff := until.AddDate(0, 0, -days)
 	key := fmt.Sprintf("%s|legacy|%d|%d", logAnalysisStrategyVersion, req.SiteID, days)
-	errorPath := fmt.Sprintf("%s/%s.error.log", logDir, site.PrimaryDomain)
-	if strings.TrimSpace(site.ErrorLogPath) != "" {
-		errorPath = strings.TrimSpace(site.ErrorLogPath)
-	}
+	errorPath := websiteLogPath(site, "error")
 	return runSiteAnalysis(ctx, key, req.Refresh, []string{logPath}, []string{errorPath}, cutoff, until, true, false)
 }
 
@@ -102,18 +96,23 @@ func (s *NginxLogService) DetectSites() ([]dto.NginxDetectedSite, error) {
 	}
 	sort.Strings(confFiles)
 
-	seen := make(map[string]bool)
 	var sites []dto.NginxDetectedSite
-	defaultLogDir := nc.GetLogDir()
-
+	counts := make(map[string]int)
+	seen := make(map[dto.NginxDetectedSite]bool)
 	for _, cf := range confFiles {
-		parsed := parseNginxConfForSites(cf, defaultLogDir)
-		for _, site := range parsed {
-			if seen[site.Name] {
+		for _, site := range parseNginxConfForSites(cf, nc.GetLogDir()) {
+			if seen[site] {
 				continue
 			}
-			seen[site.Name] = true
+			seen[site] = true
+			counts[site.Name]++
 			sites = append(sites, site)
+		}
+	}
+	for i := range sites {
+		site := &sites[i]
+		if counts[site.Name] > 1 {
+			site.Name = fmt.Sprintf("%s · %s (%s)", strings.TrimSuffix(filepath.Base(site.ConfFile), ".conf"), site.Name, site.Listener)
 		}
 	}
 
@@ -259,12 +258,7 @@ func (s *NginxLogService) websiteAccessLogs(id uint) ([]string, error) {
 	if err != nil {
 		return nil, buserr.New(constant.ErrRecordNotFound)
 	}
-	logDir := fmt.Sprintf("%s/sites", global.CONF.Nginx.GetLogDir())
-	logPath := fmt.Sprintf("%s/%s.access.log", logDir, site.PrimaryDomain)
-	if strings.TrimSpace(site.AccessLogPath) != "" {
-		logPath = strings.TrimSpace(site.AccessLogPath)
-	}
-	return []string{logPath}, nil
+	return []string{websiteLogPath(site, "access")}, nil
 }
 
 func (s *NginxLogService) resolveErrorLogs(site string) []string {
@@ -396,6 +390,7 @@ func parseNginxConfForSites(confPath, defaultLogDir string) []dto.NginxDetectedS
 
 	var curNames []string
 	var curAccess, curError string
+	var listeners []string
 
 	flushServer := func() {
 		if len(curNames) == 0 {
@@ -410,8 +405,10 @@ func parseNginxConfForSites(confPath, defaultLogDir string) []dto.NginxDetectedS
 			AccessLog: curAccess,
 			ErrorLog:  curError,
 			ConfFile:  confPath,
+			Listener:  strings.Join(listeners, " / "),
 		})
 		curNames = nil
+		listeners = nil
 		curAccess = ""
 		curError = ""
 	}
@@ -432,7 +429,14 @@ func parseNginxConfForSites(confPath, defaultLogDir string) []dto.NginxDetectedS
 			continue
 		}
 
-		if inServer {
+		if inServer && depth == serverDepth+1 {
+			if fields := strings.Fields(strings.TrimSuffix(trimmed, ";")); len(fields) >= 2 && fields[0] == "listen" {
+				listener := parseListenDirective(fields[1:])
+				label := fmt.Sprint(listener.port)
+				if !slices.Contains(listeners, label) {
+					listeners = append(listeners, label)
+				}
+			}
 			if m := serverNameRe.FindStringSubmatch(trimmed); m != nil {
 				names := strings.Fields(m[1])
 				curNames = append(curNames, names...)

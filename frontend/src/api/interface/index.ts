@@ -279,6 +279,7 @@ export interface Cronjob {
   script: string
   url: string
   website: string
+  websiteID?: number
   dbType: string
   dbName: string
   dbInstanceID: number
@@ -303,6 +304,7 @@ export interface CronjobCreateForm {
   script: string
   url: string
   website: string
+  websiteID?: number
   dbType: string
   dbName: string
   dbInstanceID: number
@@ -380,6 +382,10 @@ export interface BackupAccount {
 }
 
 export interface BackupRecord {
+  websiteID?: number
+  dbInstanceID?: number
+  snapshotID?: string
+  snapshotPath?: string
   id: number
   type: string
   name: string
@@ -396,6 +402,7 @@ export interface BackupRecord {
 }
 
 export interface BackupForm {
+  websiteID?: number
   type: string
   name: string
   accountID: number
@@ -535,6 +542,8 @@ export interface CertServerAccessLog {
 // ======================== Website ========================
 
 export interface Website {
+  alias: string
+  listeners: { port: number; ssl: boolean }[]
   id: number
   primaryDomain: string
   domains: string

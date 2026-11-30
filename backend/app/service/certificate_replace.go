@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"time"
 
 	"xpanel/app/model"
@@ -85,27 +86,17 @@ func bestReplacementCertificate(certs []model.Certificate, currentID uint, domai
 }
 
 func (s *WebsiteService) replaceWebsiteCertificate(site model.Website, certID uint) error {
-	previous := site.CertificateID
-	site.CertificateID = certID
-	site.SSLEnable = true
-	if s.websiteRepo == nil {
-		s.websiteRepo = repo.NewIWebsiteRepo()
-	}
-	if err := s.websiteRepo.Save(&site); err != nil {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+	current, err := s.websiteRepo.Get(repo.WithByID(site.ID))
+	if err != nil {
 		return err
 	}
-	if site.Status != "running" {
-		return nil
+	if current.CertificateID != site.CertificateID || !current.UpdatedAt.Equal(site.UpdatedAt) || current.SkipCertAdapt {
+		return errors.New("网站配置已变更，将在下次检查时重新评估")
 	}
-	if err := s.applyConfig(site); err != nil {
-		site.CertificateID = previous
-		_ = s.websiteRepo.Save(&site)
-		if previous > 0 {
-			_ = s.applyConfig(site)
-		}
-		return err
-	}
-	return nil
+	current.CertificateID, current.SSLEnable = certID, true
+	return s.saveWebsiteSettings(current)
 }
 
 func logCertificateReplace(format string, args ...interface{}) {

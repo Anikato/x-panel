@@ -11,6 +11,7 @@ type Cronjob struct {
 	EntryID                int    `json:"entryID"`
 	Script                 string `json:"script"`
 	URL                    string `json:"url"`
+	WebsiteID              uint   `json:"websiteID"`
 	Website                string `json:"website"`
 	DBType                 string `json:"dbType"`
 	DBName                 string `json:"dbName"`

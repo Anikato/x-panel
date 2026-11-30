@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -19,6 +20,8 @@ import (
 	archiveUtil "xpanel/utils/backup"
 	"xpanel/utils/checksum"
 	cs "xpanel/utils/cloud_storage"
+
+	"github.com/google/uuid"
 )
 
 type IBackupService interface {
@@ -52,14 +55,19 @@ type IBackupService interface {
 }
 
 type BackupOutput struct {
-	Path      string
-	Size      int64
-	SHA256    string
-	LocalPath string
-	Log       string
+	WebsiteID    uint
+	DBInstanceID uint
+	SnapshotID   string
+	SnapshotPath string
+	Path         string
+	Size         int64
+	SHA256       string
+	LocalPath    string
+	Log          string
 }
 
 type BackupJobOptions struct {
+	WebsiteID       uint
 	CompressFormat  string
 	EncryptPassword string
 	ExclusionRules  string
@@ -98,14 +106,33 @@ type BackupService struct {
 }
 
 func (s *BackupService) CreateAccount(req dto.BackupAccountCreate) error {
-	return s.repo.CreateAccount(&model.BackupAccount{
+	account := &model.BackupAccount{
 		Name: req.Name, Type: req.Type, Bucket: req.Bucket,
 		AccessKey: req.AccessKey, Credential: req.Credential,
 		BackupPath: req.BackupPath, Vars: req.Vars,
-	})
+	}
+	if account.Type == "restic" {
+		if _, err := resticRepository(account); err != nil {
+			return err
+		}
+	}
+	return s.repo.CreateAccount(account)
 }
 
 func (s *BackupService) UpdateAccount(req dto.BackupAccountUpdate) error {
+	account, err := s.repo.GetAccount(req.ID)
+	if err != nil {
+		return err
+	}
+	if account.Type == "restic" {
+		if account.BackupPath != req.BackupPath {
+			return fmt.Errorf("create another account to use a different restic repository")
+		}
+		_, err := archiveUtil.NewResticRepository(req.BackupPath, firstFilled(req.Credential, account.Credential), req.Bucket, firstFilled(req.AccessKey, account.AccessKey))
+		if err != nil {
+			return err
+		}
+	}
 	fields := map[string]interface{}{
 		"name": req.Name, "bucket": req.Bucket,
 		"backup_path": req.BackupPath, "vars": req.Vars,
@@ -121,12 +148,32 @@ func (s *BackupService) UpdateAccount(req dto.BackupAccountUpdate) error {
 
 func (s *BackupService) TestAccount(req dto.BackupAccountTest) error {
 	credential := req.Credential
-	if credential == "" && req.ID != 0 {
+	if req.ID != 0 {
 		account, err := s.repo.GetAccount(req.ID)
 		if err != nil {
 			return buserr.New(constant.ErrRecordNotFound)
 		}
-		credential = account.Credential
+		if req.Type != account.Type {
+			return fmt.Errorf("storage account type mismatch")
+		}
+		if account.Type == "restic" {
+			if req.BackupPath != account.BackupPath {
+				return fmt.Errorf("restic repository URL differs from the saved account")
+			}
+			if req.AccessKey == "" {
+				req.AccessKey = account.AccessKey
+			}
+		}
+		if credential == "" {
+			credential = account.Credential
+		}
+	}
+	if req.Type == "restic" {
+		r, err := archiveUtil.NewResticRepository(req.BackupPath, credential, req.Bucket, req.AccessKey)
+		if err != nil {
+			return err
+		}
+		return r.Test()
 	}
 	client, err := cs.NewClient(req.Type, req.Bucket, req.AccessKey, credential, req.BackupPath, req.Vars)
 	if err != nil {
@@ -356,8 +403,17 @@ func (s *BackupService) Backup(req dto.BackupCreate) error {
 	} else if req.DBInstanceID != 0 {
 		return fmt.Errorf("database instance ID is only valid for database backups")
 	}
+	if req.Type == "website" {
+		site, err := resolveBackupWebsite(req.WebsiteID, req.Name)
+		if err != nil {
+			return err
+		}
+		req.WebsiteID, req.Name, req.SourceDir = site.ID, site.Alias, site.SiteDir
+	} else if req.WebsiteID != 0 {
+		return fmt.Errorf("website ID is only valid for website backups")
+	}
 	go func() {
-		opts := BackupJobOptions{DeleteLocal: true, SourcePath: req.SourceDir}
+		opts := BackupJobOptions{WebsiteID: req.WebsiteID, DeleteLocal: true, SourcePath: req.SourceDir}
 		var output *BackupOutput
 		var err error
 		if req.Type == "database" {
@@ -366,7 +422,10 @@ func (s *BackupService) Backup(req dto.BackupCreate) error {
 			output, err = s.PerformBackupWithOptions(req.Type, req.Name, req.DBType, req.SourceDir, req.AccountID, opts)
 		}
 		record := &model.BackupRecord{
-			Type: req.Type, Name: req.Name, AccountID: req.AccountID,
+			Type: req.Type, Name: req.Name, AccountID: req.AccountID, WebsiteID: req.WebsiteID, DBInstanceID: req.DBInstanceID,
+		}
+		if output != nil {
+			record.SnapshotID, record.SnapshotPath = output.SnapshotID, output.SnapshotPath
 		}
 		if err != nil {
 			record.Status = constant.StatusFailed
@@ -407,11 +466,20 @@ func (s *BackupService) PerformBackupWithOptions(backupType, name, dbType, sourc
 		}
 		return s.PerformDatabaseInstanceBackupWithOptions(id, accountID, opts)
 	}
+	if backupType == "website" {
+		site, err := resolveBackupWebsite(opts.WebsiteID, name)
+		if err != nil {
+			return &BackupOutput{WebsiteID: opts.WebsiteID}, err
+		}
+		opts.WebsiteID, sourceDir = site.ID, site.SiteDir
+		name = fmt.Sprint(site.ID)
+	}
 	log := &backupLog{}
 	output, err := s.performBackupWithOptions(backupType, name, sourceDir, accountID, opts, log)
 	if output == nil {
 		output = &BackupOutput{}
 	}
+	output.WebsiteID = opts.WebsiteID
 	output.Log = log.String()
 	if err != nil {
 		log.step("backup failed: %v", err)
@@ -421,15 +489,21 @@ func (s *BackupService) PerformBackupWithOptions(backupType, name, dbType, sourc
 }
 
 func (s *BackupService) performBackupWithOptions(backupType, name, sourceDir string, accountID uint, opts BackupJobOptions, log *backupLog) (*BackupOutput, error) {
-	account, err := s.repo.GetAccount(accountID)
-	if err != nil {
-		return nil, buserr.New(constant.ErrRecordNotFound)
+	var account *model.BackupAccount
+	var err error
+	if accountID != 0 || backupType != "website" {
+		account, err = s.repo.GetAccount(accountID)
+		if err != nil {
+			return nil, buserr.New(constant.ErrRecordNotFound)
+		}
+		log.step("start %s backup name=%s account=%s(%s) path=%s", backupType, name, account.Name, account.Type, account.BackupPath)
 	}
-	log.step("start %s backup name=%s account=%s(%s) path=%s", backupType, name, account.Name, account.Type, account.BackupPath)
 
-	client, err := cs.NewClient(account.Type, account.Bucket, account.AccessKey, account.Credential, account.BackupPath, account.Vars)
-	if err != nil {
-		return nil, fmt.Errorf("create storage client failed: %v", err)
+	if account != nil && directResticBackup(account, opts) {
+		if backupType != "website" && backupType != "directory" {
+			return nil, fmt.Errorf("unsupported backup type: %s", backupType)
+		}
+		return backupRestic(account, sourceDir, backupType, true, opts, log)
 	}
 
 	timestamp := time.Now().Format("20060102150405")
@@ -443,7 +517,7 @@ func (s *BackupService) performBackupWithOptions(backupType, name, sourceDir str
 	switch backupType {
 	case "website":
 		log.step("pack website directory, excludes=%q format=%s", compactSpace(opts.ExclusionRules), defaultCompress(opts.CompressFormat))
-		localFile, targetPath, err = s.backupWebsite(name, outDir, timestamp, opts)
+		localFile, targetPath, err = s.backupWebsite(sourceDir, name, outDir, timestamp, opts)
 	case "directory":
 		log.step("pack directory %s, excludes=%q format=%s", sourceDir, compactSpace(opts.ExclusionRules), defaultCompress(opts.CompressFormat))
 		localFile, targetPath, err = s.backupDirectory(sourceDir, name, outDir, timestamp, opts)
@@ -453,7 +527,15 @@ func (s *BackupService) performBackupWithOptions(backupType, name, sourceDir str
 	if err != nil {
 		return nil, err
 	}
-	return s.uploadLocalBackup(client, account.Type, localFile, targetPath, opts, log)
+	if account == nil {
+		hash, err := checksum.FileSHA256(localFile)
+		if err != nil {
+			return nil, err
+		}
+		log.step("backup saved: %s", localFile)
+		return &BackupOutput{Path: localFile, LocalPath: localFile, Size: fileSize(localFile), SHA256: hash}, nil
+	}
+	return s.uploadToAccount(account, localFile, targetPath, opts, log)
 }
 
 func (s *BackupService) PerformDatabaseInstanceBackupWithInfo(instanceID uint, accountID uint) (*BackupOutput, error) {
@@ -466,6 +548,7 @@ func (s *BackupService) PerformDatabaseInstanceBackupWithOptions(instanceID uint
 	if output == nil {
 		output = &BackupOutput{}
 	}
+	output.DBInstanceID = instanceID
 	output.Log = log.String()
 	if err != nil {
 		log.step("backup failed: %v", err)
@@ -475,35 +558,57 @@ func (s *BackupService) PerformDatabaseInstanceBackupWithOptions(instanceID uint
 }
 
 func (s *BackupService) performDatabaseInstanceBackup(instanceID uint, accountID uint, opts BackupJobOptions, log *backupLog) (*BackupOutput, error) {
-	account, err := s.repo.GetAccount(accountID)
-	if err != nil {
-		return nil, buserr.New(constant.ErrRecordNotFound)
-	}
-	log.step("start database instance %d backup account=%s(%s)", instanceID, account.Name, account.Type)
-
-	client, err := cs.NewClient(account.Type, account.Bucket, account.AccessKey, account.Credential, account.BackupPath, account.Vars)
-	if err != nil {
-		return nil, fmt.Errorf("create storage client failed: %v", err)
-	}
-
-	timestamp := time.Now().Format("20060102150405")
 	outDir := durableBackupDir("database")
 	if err := os.MkdirAll(outDir, 0750); err != nil {
 		return nil, err
 	}
-
-	localFile, targetPath, err := s.backupDatabaseInstance(instanceID, outDir, timestamp)
+	instance, server, err := s.dbRepo.GetInstanceWithServer(instanceID, "")
 	if err != nil {
 		return nil, err
 	}
-	return s.uploadLocalBackup(client, account.Type, localFile, targetPath, opts, log)
+	log.step("export database instance %d", instanceID)
+	localFile, err := writeDatabaseBackup(outDir, instance, server, time.Now().Format("20060102150405"), opts.EncryptPassword)
+	if err != nil {
+		return nil, err
+	}
+	if accountID == 0 {
+		hash, err := checksum.FileSHA256(localFile)
+		if err != nil {
+			return nil, err
+		}
+		log.step("backup saved: %s", localFile)
+		return &BackupOutput{Path: localFile, LocalPath: localFile, SHA256: hash, Size: fileSize(localFile)}, nil
+	}
+	folder := instance.Name
+	if !filepath.IsLocal(folder) || filepath.Base(folder) != folder || folder == "." {
+		folder = fmt.Sprint(instanceID)
+	}
+	target := filepath.Join("database", folder, filepath.Base(localFile))
+	return s.uploadExisting(accountID, localFile, target, opts, log)
 }
 
 func (s *BackupService) UploadExistingFile(accountID uint, localFile, targetPath string, opts BackupJobOptions) (*BackupOutput, error) {
 	log := &backupLog{}
+	out, err := s.uploadExisting(accountID, localFile, targetPath, opts, log)
+	if out == nil {
+		out = &BackupOutput{LocalPath: localFile}
+	}
+	out.Log = log.String()
+	return out, err
+}
+
+func (s *BackupService) uploadExisting(accountID uint, localFile, targetPath string, opts BackupJobOptions, log *backupLog) (*BackupOutput, error) {
 	account, err := s.repo.GetAccount(accountID)
 	if err != nil {
 		return &BackupOutput{LocalPath: localFile, Log: log.String()}, buserr.New(constant.ErrRecordNotFound)
+	}
+	return s.uploadToAccount(account, localFile, targetPath, opts, log)
+}
+
+func (s *BackupService) uploadToAccount(account *model.BackupAccount, localFile, targetPath string, opts BackupJobOptions, log *backupLog) (*BackupOutput, error) {
+	if account.Type == "restic" {
+		kind, _, _ := strings.Cut(filepath.ToSlash(targetPath), "/")
+		return backupRestic(account, localFile, kind, false, opts, log)
 	}
 	log.step("upload existing file account=%s(%s) dest=%s", account.Name, account.Type, targetPath)
 	client, err := cs.NewClient(account.Type, account.Bucket, account.AccessKey, account.Credential, account.BackupPath, account.Vars)
@@ -511,12 +616,7 @@ func (s *BackupService) UploadExistingFile(accountID uint, localFile, targetPath
 		log.step("create storage client failed: %v", err)
 		return &BackupOutput{LocalPath: localFile, Log: log.String()}, fmt.Errorf("create storage client failed: %v", err)
 	}
-	output, err := s.uploadLocalBackup(client, account.Type, localFile, targetPath, opts, log)
-	if output == nil {
-		output = &BackupOutput{LocalPath: localFile}
-	}
-	output.Log = log.String()
-	return output, err
+	return s.uploadLocalBackup(client, account.Type, localFile, targetPath, opts, log)
 }
 
 func (s *BackupService) uploadLocalBackup(client cs.CloudStorageClient, accountType, localFile, targetPath string, opts BackupJobOptions, log *backupLog) (*BackupOutput, error) {
@@ -599,17 +699,36 @@ func backupFailureMessage(output *BackupOutput, err error) string {
 	return err.Error()
 }
 
-func (s *BackupService) backupWebsite(name, tmpDir, timestamp string, opts BackupJobOptions) (string, string, error) {
-	websiteRepo := repo.NewIWebsiteRepo()
-	website, err := websiteRepo.Get(repo.WithByPrimaryDomain(name))
-	var siteDir string
-	if err == nil && website.SiteDir != "" {
-		siteDir = website.SiteDir
+func resolveBackupWebsite(id uint, domain string) (model.Website, error) {
+	websites := repo.NewIWebsiteRepo()
+	var site model.Website
+	if id != 0 {
+		var err error
+		site, err = websites.Get(repo.WithByID(id))
+		if err != nil {
+			return site, fmt.Errorf("找不到备份站点 #%d: %w", id, err)
+		}
 	} else {
-		siteDir = filepath.Join("/var/www", name)
+		matches, err := websites.GetList(repo.WithByPrimaryDomain(domain))
+		if err != nil {
+			return site, err
+		}
+		if len(matches) != 1 {
+			return site, fmt.Errorf("无法按域名 %q 唯一确定备份站点，请选择站点 ID", domain)
+		}
+		site = matches[0]
 	}
+	if site.Type == "static" && site.ConfigMode != "source" {
+		site.SiteDir = websiteStaticRoot(site)
+	}
+	if !filepath.IsAbs(site.SiteDir) {
+		return site, fmt.Errorf("站点 %s 未配置备份目录", site.Alias)
+	}
+	return site, nil
+}
 
-	fileName := fmt.Sprintf("website_%s_%s.tar.gz", name, timestamp)
+func (s *BackupService) backupWebsite(siteDir, name, tmpDir, timestamp string, opts BackupJobOptions) (string, string, error) {
+	fileName := fmt.Sprintf("website_%s_%s_%s.tar.gz", name, timestamp, uuid.NewString())
 	if err := ensureBackupTempSpace(siteDir, tmpDir); err != nil {
 		return "", "", err
 	}
@@ -722,29 +841,6 @@ func isBackupTempArchive(name string) bool {
 		strings.HasSuffix(name, ".tar.xz.enc")
 }
 
-func (s *BackupService) backupDatabaseInstance(instanceID uint, tmpDir, timestamp string) (string, string, error) {
-	instance, server, err := s.dbRepo.GetInstanceWithServer(instanceID, "")
-	if err != nil {
-		return "", "", err
-	}
-
-	localFile, err := reserveDatabaseBackup(tmpDir, instance, server.Type, timestamp)
-	if err != nil {
-		return "", "", err
-	}
-	fileName := filepath.Base(localFile)
-
-	if err := dumpDatabase(server, instance.Name, localFile); err != nil {
-		_ = os.Remove(localFile)
-		return "", "", err
-	}
-	folder := instance.Name
-	if !filepath.IsLocal(folder) || filepath.Base(folder) != folder || folder == "." {
-		folder = fmt.Sprint(instance.ID)
-	}
-	return localFile, filepath.Join("database", folder, fileName), nil
-}
-
 func (s *BackupService) backupDirectory(sourceDir, name, tmpDir, timestamp string, opts BackupJobOptions) (string, string, error) {
 	if name == "" {
 		name = filepath.Base(sourceDir)
@@ -768,10 +864,13 @@ func (s *BackupService) backupDirectory(sourceDir, name, tmpDir, timestamp strin
 
 func (s *BackupService) SearchRecords(req dto.BackupRecordSearch) (int64, []dto.BackupRecordInfo, error) {
 	opts := []repo.DBOption{
-		repo.WithBackupType(req.Type),
+		repo.WithBackupType(req.Type), repo.WithDatabaseBackupInstance(req.DBInstanceID, req.Name),
 		repo.WithAccountID(req.AccountID),
 		repo.WithBackupName(req.Name),
 		repo.WithBackupStatus(req.Status),
+	}
+	if req.WebsiteID > 0 {
+		opts = append(opts, repo.WithWebsiteBackupID(req.WebsiteID))
 	}
 	total, records, err := s.repo.PageRecord(req.Page, req.PageSize, opts...)
 	if err != nil {
@@ -781,7 +880,7 @@ func (s *BackupService) SearchRecords(req dto.BackupRecordSearch) (int64, []dto.
 	for _, r := range records {
 		items = append(items, dto.BackupRecordInfo{
 			ID: r.ID, CreatedAt: r.CreatedAt, Type: r.Type,
-			Name: r.Name, AccountID: r.AccountID, CronjobID: r.CronjobID, FileName: r.FileName,
+			WebsiteID: r.WebsiteID, DBInstanceID: r.DBInstanceID, SnapshotID: r.SnapshotID, SnapshotPath: r.SnapshotPath, Name: r.Name, AccountID: r.AccountID, CronjobID: r.CronjobID, FileName: r.FileName,
 			FileDir: r.FileDir, Size: r.Size, SHA256: r.SHA256, SourcePath: r.SourcePath,
 			Status: r.Status, Message: r.Message,
 		})
@@ -794,7 +893,7 @@ func (s *BackupService) DeleteRecord(id uint) error {
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
 	}
-	if record.Status == constant.StatusSuccess {
+	if record.Status == constant.StatusSuccess || record.SnapshotID != "" {
 		if err := s.deleteRecordFile(record); err != nil {
 			return fmt.Errorf("delete backup file failed: %v", err)
 		}
@@ -819,6 +918,7 @@ func (s *BackupService) CreateRecordFromOutput(backupType, name string, accountI
 		output = &BackupOutput{}
 	}
 	record := &model.BackupRecord{
+		WebsiteID: output.WebsiteID, DBInstanceID: output.DBInstanceID, SnapshotID: output.SnapshotID, SnapshotPath: output.SnapshotPath,
 		CronjobID:  cronjobID,
 		Type:       backupType,
 		Name:       name,
@@ -851,19 +951,36 @@ func (s *BackupService) CleanSuccessfulRecords(cronjobID uint, retainCopies uint
 	if err != nil {
 		return err
 	}
+	var cleanupErrors []error
 	retained := make(map[string]uint)
 	for _, record := range records {
 		key := fmt.Sprintf("%s/%s/%d", record.Type, record.Name, record.AccountID)
+		if record.Type == "database" {
+			// Historical records with no trustworthy instance ID require manual cleanup.
+			if record.DBInstanceID == 0 {
+				continue
+			}
+			key = fmt.Sprintf("database/%d/%d", record.DBInstanceID, record.AccountID)
+		}
+		if record.Type == "website" {
+			if record.WebsiteID == 0 {
+				continue
+			}
+			key = fmt.Sprintf("website/%d/%d", record.WebsiteID, record.AccountID)
+		}
 		retained[key]++
 		if retained[key] <= retainCopies {
 			continue
 		}
 		if err := s.deleteRecordFile(&record); err != nil {
-			global.LOG.Warnf("delete retained backup file failed: %v", err)
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("remove backup %d: %w", record.ID, err))
+			continue
 		}
-		_ = s.repo.DeleteRecord(record.ID)
+		if err := s.repo.DeleteRecord(record.ID); err != nil {
+			cleanupErrors = append(cleanupErrors, err)
+		}
 	}
-	return nil
+	return errors.Join(cleanupErrors...)
 }
 
 func (s *BackupService) PrepareRecordFile(id uint, expectedType string) (string, func(), error) {
@@ -891,11 +1008,14 @@ func (s *BackupService) PrepareRecordFile(id uint, expectedType string) (string,
 	if err != nil {
 		return "", nil, buserr.New(constant.ErrRecordNotFound)
 	}
+	if record.SnapshotID != "" {
+		return prepareResticFile(account, record)
+	}
 	client, err := cs.NewClient(account.Type, account.Bucket, account.AccessKey, account.Credential, account.BackupPath, account.Vars)
 	if err != nil {
 		return "", nil, err
 	}
-	tmp, err := os.CreateTemp("", "xpanel-backup-record-*"+filepath.Ext(record.FileName))
+	tmp, err := os.CreateTemp("", "xpanel-backup-record-*-"+filepath.Base(record.FileName))
 	if err != nil {
 		return "", nil, err
 	}
@@ -936,6 +1056,17 @@ func verifyBackupRecordFile(path string, record *model.BackupRecord) error {
 }
 
 func (s *BackupService) deleteRecordFile(record *model.BackupRecord) error {
+	if record.SnapshotID != "" {
+		account, err := s.repo.GetAccount(record.AccountID)
+		if err != nil {
+			return err
+		}
+		r, err := resticRepository(account)
+		if err != nil {
+			return err
+		}
+		return r.Forget(record.SnapshotID)
+	}
 	filePath := recordPath(record)
 	if filePath == "" {
 		return nil

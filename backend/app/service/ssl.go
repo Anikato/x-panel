@@ -739,6 +739,8 @@ func (s *CertificateService) bindCertificateToWebsite(cert model.Certificate) er
 	if cert.WebsiteID == 0 {
 		return nil
 	}
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
 	websiteRepo := repo.NewIWebsiteRepo()
 	site, err := websiteRepo.Get(repo.WithByID(cert.WebsiteID))
 	if err != nil {
@@ -752,17 +754,8 @@ func (s *CertificateService) bindCertificateToWebsite(cert model.Certificate) er
 	if site.SSLProtocols == "" {
 		site.SSLProtocols = "TLSv1.2 TLSv1.3"
 	}
-	if err := websiteRepo.Save(&site); err != nil {
-		return err
-	}
-	if site.Status == "running" && site.ConfigMode != "source" {
-		websiteSvc := &WebsiteService{
-			websiteRepo: websiteRepo,
-			certRepo:    s.certRepo,
-		}
-		return websiteSvc.applyConfig(site)
-	}
-	return nil
+	websiteSvc := &WebsiteService{websiteRepo: websiteRepo, certRepo: s.certRepo}
+	return websiteSvc.saveWebsiteSettings(site)
 }
 
 func (s *CertificateService) prepareHTTP01Website(cert model.Certificate) error {
@@ -772,6 +765,8 @@ func (s *CertificateService) prepareHTTP01Website(cert model.Certificate) error 
 	if !global.CONF.Nginx.IsInstalled() {
 		return buserr.New(constant.ErrNginxNotInstalled)
 	}
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
 	websiteRepo := repo.NewIWebsiteRepo()
 	site, err := websiteRepo.Get(repo.WithByID(cert.WebsiteID))
 	if err != nil {
@@ -788,7 +783,7 @@ func (s *CertificateService) prepareHTTP01Website(cert model.Certificate) error 
 		certRepo:    s.certRepo,
 	}
 	if site.Status != "running" {
-		if err := websiteSvc.Enable(site.ID); err != nil {
+		if err := websiteSvc.enable(site.ID); err != nil {
 			return err
 		}
 		return nil

@@ -84,7 +84,7 @@ ErrNginxLogBusy:
 
 # 网站管理错误
 ErrWebsiteDomainExist:
-  other: "该域名已被其他网站使用"
+  other: "监听端口和 server_name 与已有站点冲突：{{.detail}}"
 ErrWebsiteApplyConfig:
   other: "应用 Nginx 配置失败: {{.detail}}"
 ErrWebsiteNotFound:

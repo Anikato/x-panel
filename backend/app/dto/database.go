@@ -87,5 +87,6 @@ type DatabaseInstanceBackup struct {
 type DatabaseInstanceRestore struct {
 	ID             uint   `json:"id" binding:"required"`
 	File           string `json:"file"`
+	Password       string `json:"password"`
 	BackupRecordID uint   `json:"backupRecordID"`
 }

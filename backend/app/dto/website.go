@@ -13,8 +13,12 @@ type WebsiteCreate struct {
 	ConfigMode    string `json:"configMode" binding:"omitempty,oneof=managed source"`
 
 	// Listen ports (0 = use nginx default: 80 / 443)
-	HttpPort  int `json:"httpPort"`
-	HttpsPort int `json:"httpsPort"`
+	HttpPort  int `json:"httpPort" binding:"gte=0,lte=65535"`
+	HttpsPort int `json:"httpsPort" binding:"gte=0,lte=65535"`
+
+	SSLEnable     bool   `json:"sslEnable"`
+	CertificateID uint   `json:"certificateID"`
+	HttpConfig    string `json:"httpConfig" binding:"omitempty,oneof=httpOnly httpsOnly HTTPSRedirect HTTPAlso"`
 
 	// Static
 	SiteDir string `json:"siteDir"`
@@ -43,8 +47,8 @@ type WebsiteUpdate struct {
 	IndexFile     string `json:"indexFile"`
 
 	// Listen ports
-	HttpPort  int `json:"httpPort"`
-	HttpsPort int `json:"httpsPort"`
+	HttpPort  int `json:"httpPort" binding:"gte=0,lte=65535"`
+	HttpsPort int `json:"httpsPort" binding:"gte=0,lte=65535"`
 
 	// Reverse proxy
 	ProxyPass string `json:"proxyPass"`
@@ -77,10 +81,11 @@ type WebsiteUpdate struct {
 	Redirects string `json:"redirects"`
 
 	// Logs
-	AccessLog     bool   `json:"accessLog"`
-	ErrorLog      bool   `json:"errorLog"`
-	AccessLogPath string `json:"accessLogPath"`
-	ErrorLogPath  string `json:"errorLogPath"`
+	LogRetentionDays *int32 `json:"logRetentionDays" binding:"omitempty,gte=0"`
+	AccessLog        bool   `json:"accessLog"`
+	ErrorLog         bool   `json:"errorLog"`
+	AccessLogPath    string `json:"accessLogPath"`
+	ErrorLogPath     string `json:"errorLogPath"`
 
 	// Performance & Optimization
 	GzipEnable        bool `json:"gzipEnable"`
@@ -108,7 +113,13 @@ type WebsiteSearch struct {
 
 // --- 响应 ---
 
+type WebsiteListener struct {
+	Port int  `json:"port"`
+	SSL  bool `json:"ssl"`
+}
+
 type WebsiteInfo struct {
+	Listeners             []WebsiteListener          `json:"listeners"`
 	ID                    uint                       `json:"id"`
 	PrimaryDomain         string                     `json:"primaryDomain"`
 	Domains               string                     `json:"domains"`
@@ -167,10 +178,11 @@ type WebsiteDetail struct {
 	Rewrite   string `json:"rewrite"`
 	Redirects string `json:"redirects"`
 
-	AccessLog     bool   `json:"accessLog"`
-	ErrorLog      bool   `json:"errorLog"`
-	AccessLogPath string `json:"accessLogPath"`
-	ErrorLogPath  string `json:"errorLogPath"`
+	AccessLog        bool   `json:"accessLog"`
+	ErrorLog         bool   `json:"errorLog"`
+	AccessLogPath    string `json:"accessLogPath"`
+	ErrorLogPath     string `json:"errorLogPath"`
+	LogRetentionDays int32  `json:"logRetentionDays"`
 
 	GzipEnable        bool `json:"gzipEnable"`
 	SecurityHeaders   bool `json:"securityHeaders"`

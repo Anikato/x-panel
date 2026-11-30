@@ -29,7 +29,7 @@
       <el-table-column :label="$t('website.title')" min-width="220">
         <template #default="{ row }">
           <div class="domain-cell">
-            <el-link type="primary" @click="goConfig(row.id)">{{ row.primaryDomain }}</el-link>
+            <el-link type="primary" @click="goConfig(row.id)">{{ row.alias || row.primaryDomain }}</el-link>
             <el-popover v-if="additionalDomainCount(row)" placement="bottom-start" :width="280" trigger="click">
               <template #reference>
                 <button type="button" class="domain-extra">+{{ additionalDomainCount(row) }}</button>
@@ -37,6 +37,7 @@
               <div>{{ additionalDomains(row).join(', ') }}</div>
             </el-popover>
           </div>
+          <div class="muted-text">{{ row.primaryDomain }}<template v-if="websitePorts(row)"> · {{ websitePorts(row) }}</template></div>
           <div v-if="row.remark" class="remark-text">{{ row.remark }}</div>
         </template>
       </el-table-column>
@@ -146,7 +147,7 @@
         </template>
         <template v-else>
         <el-form-item :label="$t('website.domain')">
-          <el-input v-model="createForm.primaryDomain" placeholder="example.com" />
+          <el-input v-model="createForm.primaryDomain" placeholder="example.com / 192.0.2.10" />
         </el-form-item>
         <el-form-item :label="$t('website.alias')">
           <el-input v-model="createForm.alias" :placeholder="createForm.primaryDomain ? createForm.primaryDomain.replace(/\./g, '_') : 'example_com'" />
@@ -177,7 +178,24 @@
         <el-form-item :label="$t('commons.description')">
           <el-input v-model="createForm.remark" />
         </el-form-item>
-        <el-form-item label="HTTP 端口">
+        <el-form-item label="启用 HTTPS">
+          <el-switch v-model="createForm.sslEnable" @change="loadCreateCertificates" />
+        </el-form-item>
+        <template v-if="createForm.sslEnable">
+          <el-form-item :label="$t('website.selectCert')" required>
+            <el-select v-model="createForm.certificateID" filterable placeholder="选择证书">
+              <el-option v-for="cert in createCertificates" :key="cert.id" :value="cert.id" :label="cert.primaryDomain" />
+            </el-select>
+          </el-form-item>
+          <el-form-item :label="$t('website.httpConfig')">
+            <el-select v-model="createForm.httpConfig">
+              <el-option value="httpsOnly" :label="$t('website.httpConfigHTTPSOnly')" />
+              <el-option value="HTTPSRedirect" :label="$t('website.httpConfigHTTPSRedirect')" />
+              <el-option value="HTTPAlso" :label="$t('website.httpConfigHTTPAlso')" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <el-form-item v-if="!createForm.sslEnable || createForm.httpConfig !== 'httpsOnly'" label="HTTP 端口">
           <el-input-number
             v-model="createForm.httpPort"
             :min="0"
@@ -188,7 +206,7 @@
           />
           <div class="form-tip">留空或 0 使用默认端口 80</div>
         </el-form-item>
-        <el-form-item label="HTTPS 端口">
+        <el-form-item v-if="createForm.sslEnable" label="HTTPS 端口">
           <el-input-number
             v-model="createForm.httpsPort"
             :min="0"
@@ -310,12 +328,13 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { FolderOpened, RefreshRight, ArrowUp, Folder } from '@element-plus/icons-vue'
 import {
-  searchWebsite, createWebsite, deleteWebsite, enableWebsite, disableWebsite,
+  websitePorts, searchWebsite, createWebsite, deleteWebsite, enableWebsite, disableWebsite,
   inspectExternalNginxSite, createExternalNginxSite, checkWebsiteCertificateHealthBatch,
   scanExternalNginxSites, importExternalNginxSites,
 } from '@/api/modules/website'
+import { searchCertificate } from '@/api/modules/ssl'
 import { listFiles } from '@/api/modules/file'
-import type { ExternalNginxSitePreview, NginxSiteScanItem, Website, WebsiteCertificateHealth } from '@/api/interface'
+import type { Certificate, ExternalNginxSitePreview, NginxSiteScanItem, Website, WebsiteCertificateHealth } from '@/api/interface'
 import DomainListInput from '@/components/website/DomainListInput.vue'
 import { parseDomainList } from '@/utils/domains'
 
@@ -340,6 +359,18 @@ const externalPreview = ref<ExternalNginxSitePreview | null>(null)
 const certificateBatchLoading = ref(false)
 const certificateDialogVisible = ref(false)
 const certificateBatchResults = ref<WebsiteCertificateHealth[]>([])
+const createCertificates = ref<Certificate[]>([])
+const loadCreateCertificates = async () => {
+  if (!createForm.value.sslEnable) return
+  const certs: Certificate[] = []
+  for (let page = 1; ; page++) {
+    const { data } = await searchCertificate({ page, pageSize: 100 })
+    const items = data.items || []
+    certs.push(...items)
+    if (!items.length || certs.length >= data.total) break
+  }
+  createCertificates.value = certs
+}
 const createForm = ref({
   primaryDomain: '',
   alias: '',
@@ -353,6 +384,7 @@ const createForm = ref({
   errorLogPath: '',
   httpPort: 0,
   httpsPort: 0,
+  sslEnable: false, certificateID: undefined as number | undefined, httpConfig: 'httpsOnly',
   path: '',
 })
 
@@ -435,7 +467,7 @@ const loadWebsites = async () => {
 }
 
 const openCreateDialog = () => {
-  createForm.value = { primaryDomain: '', alias: '', domains: '', type: 'static', configMode: 'managed', remark: '', siteDir: '', proxyPass: '', accessLogPath: '', errorLogPath: '', httpPort: 0, httpsPort: 0, path: '' }
+  createForm.value = { primaryDomain: '', alias: '', domains: '', type: 'static', configMode: 'managed', remark: '', siteDir: '', proxyPass: '', accessLogPath: '', errorLogPath: '', httpPort: 0, httpsPort: 0, sslEnable: false, certificateID: undefined, httpConfig: 'httpsOnly', path: '' }
   externalPreview.value = null
   createDialogVisible.value = true
 }
@@ -567,12 +599,13 @@ const handleCreate = async () => {
     } finally { createLoading.value = false }
     return
   }
+  if (createForm.value.sslEnable && !createForm.value.certificateID) { ElMessage.warning('请选择 HTTPS 证书'); return }
   if (!createForm.value.primaryDomain) { ElMessage.warning('请输入域名'); return }
   if (createForm.value.configMode !== 'source' && createForm.value.type === 'reverse_proxy' && !createForm.value.proxyPass) { ElMessage.warning('请输入代理地址'); return }
   if (createForm.value.configMode === 'source' && !createForm.value.siteDir) { ElMessage.warning('请输入网站目录'); return }
   createLoading.value = true
   try {
-    const { data } = await createWebsite(createForm.value)
+    const { data } = await createWebsite({ ...createForm.value, certificateID: createForm.value.sslEnable ? createForm.value.certificateID : 0, httpConfig: createForm.value.sslEnable ? createForm.value.httpConfig : 'HTTPSRedirect' })
     if (data?.activationError) {
       ElMessage.warning('网站已保存，但启用失败。修复后可在列表中点击启用。' + data.activationError)
     } else if (data?.status === 'stopped') {

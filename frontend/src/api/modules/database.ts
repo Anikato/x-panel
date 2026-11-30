@@ -58,5 +58,5 @@ export const uploadDatabaseRestoreFile = (file: File, onProgress?: (percent: num
       : undefined,
   })
 }
-export const restoreDatabaseInstance = (data: { id: number; file?: string; backupRecordID?: number }) =>
+export const restoreDatabaseInstance = (data: { id: number; file?: string; backupRecordID?: number; password?: string }) =>
   http.post('/databases/instances/restore', data, { timeout: 0 })

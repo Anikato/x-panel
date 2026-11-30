@@ -101,7 +101,7 @@ func (r *BackupRepo) ListRecords(opts ...DBOption) ([]model.BackupRecord, error)
 	for _, opt := range opts {
 		db = opt(db)
 	}
-	return items, db.Order("created_at desc").Find(&items).Error
+	return items, db.Order("created_at desc, id desc").Find(&items).Error
 }
 
 func (r *BackupRepo) DeleteRecord(id uint) error {
@@ -131,6 +131,23 @@ func WithAccountID(id uint) DBOption {
 			return db.Where("account_id = ?", id)
 		}
 		return db
+	}
+}
+
+func WithWebsiteBackupID(id uint) DBOption {
+	return func(db *gorm.DB) *gorm.DB { return db.Where("website_id = ?", id) }
+}
+
+func WithDatabaseBackupInstance(id uint, name string) DBOption {
+	return func(db *gorm.DB) *gorm.DB {
+		if id == 0 {
+			return db
+		}
+		// Keep name-only history when the selected instance is the only one with that name.
+		if name != "" {
+			return db.Where("(db_instance_id = ? OR (COALESCE(db_instance_id,0) = 0 AND 1 = (SELECT COUNT(*) FROM database_instances WHERE name = ?)))", id, name)
+		}
+		return db.Where("db_instance_id = ?", id)
 	}
 }
 

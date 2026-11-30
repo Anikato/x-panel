@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"html"
@@ -88,25 +89,11 @@ func NewIWebsiteService() IWebsiteService {
 }
 
 func (s *WebsiteService) Create(req dto.WebsiteCreate) (*dto.WebsiteCreateResult, error) {
-	exist, _ := s.websiteRepo.Get(repo.WithByPrimaryDomain(req.PrimaryDomain))
-	if exist.ID > 0 {
-		return nil, buserr.New(constant.ErrWebsiteDomainExist)
-	}
-
-	alias := strings.TrimSpace(req.Alias)
-	if alias == "" {
-		alias = domainToAlias(req.PrimaryDomain)
-	}
-	// 检查 alias 唯一性
-	existAlias, _ := s.websiteRepo.Get(repo.WithByAlias(alias))
-	if existAlias.ID > 0 {
-		return nil, buserr.WithDetail(constant.ErrRecordExist, "alias already exists: "+alias, nil)
-	}
-
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
 	site := model.Website{
 		PrimaryDomain:     req.PrimaryDomain,
 		Domains:           normalizeExtraDomains(req.PrimaryDomain, req.Domains),
-		Alias:             alias,
 		Type:              req.Type,
 		Status:            "stopped",
 		Remark:            req.Remark,
@@ -118,7 +105,9 @@ func (s *WebsiteService) Create(req dto.WebsiteCreate) (*dto.WebsiteCreateResult
 		HttpPort:          req.HttpPort,
 		HttpsPort:         req.HttpsPort,
 		IndexFile:         "index.html index.htm",
-		HttpConfig:        "HTTPSRedirect",
+		HttpConfig:        req.HttpConfig,
+		SSLEnable:         req.SSLEnable,
+		CertificateID:     req.CertificateID,
 		SSLProtocols:      "TLSv1.2 TLSv1.3",
 		AccessLog:         true,
 		ErrorLog:          true,
@@ -126,11 +115,38 @@ func (s *WebsiteService) Create(req dto.WebsiteCreate) (*dto.WebsiteCreateResult
 		SecurityHeaders:   true,
 		StaticCacheEnable: false,
 	}
+	if site.HttpConfig == "" {
+		site.HttpConfig = "HTTPSRedirect"
+	}
+	if site.SSLEnable && site.CertificateID == 0 {
+		return nil, fmt.Errorf("请选择 HTTPS 证书")
+	}
+	if site.SSLEnable {
+		if _, err := s.certRepo.Get(repo.WithByID(site.CertificateID)); err != nil {
+			return nil, err
+		}
+	}
+	httpPort, httpsPort := managedWebsitePorts(site)
+	port := httpsPort
+	if port == 0 {
+		port = httpPort
+	}
+	alias, err := s.availableAlias(req.Alias, site.PrimaryDomain, port)
+	if err != nil {
+		return nil, err
+	}
+	site.Alias = alias
+	if err := s.checkWebsiteBindings(s.siteBindings(site), 0); err != nil {
+		return nil, err
+	}
+
 	if site.ConfigMode == "" {
 		site.ConfigMode = "managed"
 	}
 	if site.ConfigMode == "source" {
 		site.Status = "running"
+	} else {
+		site.LogRetentionDays = defaultWebsiteLogRetentionDays
 	}
 
 	if site.Type == "static" && site.SiteDir == "" {
@@ -148,7 +164,7 @@ func (s *WebsiteService) Create(req dto.WebsiteCreate) (*dto.WebsiteCreateResult
 	}
 	result := &dto.WebsiteCreateResult{ID: site.ID, Status: site.Status}
 	if site.ConfigMode != "source" && global.CONF.Nginx.IsInstalled() {
-		if err := s.Enable(site.ID); err != nil {
+		if err := s.enable(site.ID); err != nil {
 			result.ActivationError = err.Error()
 			global.LOG.Warnf("Auto-enable website %s failed: %v", site.PrimaryDomain, err)
 		} else {
@@ -170,6 +186,9 @@ func prepareWebsiteDirectory(site model.Website) error {
 }
 
 func (s *WebsiteService) Update(req dto.WebsiteUpdate) error {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	site, err := s.websiteRepo.Get(repo.WithByID(req.ID))
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
@@ -178,12 +197,7 @@ func (s *WebsiteService) Update(req dto.WebsiteUpdate) error {
 		return buserr.New(constant.ErrWebsiteExternalOperationDenied)
 	}
 
-	// 如果域名变了，检查唯一性
-	if req.PrimaryDomain != "" && req.PrimaryDomain != site.PrimaryDomain {
-		exist, _ := s.websiteRepo.Get(repo.WithByPrimaryDomain(req.PrimaryDomain))
-		if exist.ID > 0 && exist.ID != site.ID {
-			return buserr.New(constant.ErrWebsiteDomainExist)
-		}
+	if req.PrimaryDomain != "" {
 		site.PrimaryDomain = req.PrimaryDomain
 	}
 
@@ -224,6 +238,13 @@ func (s *WebsiteService) Update(req dto.WebsiteUpdate) error {
 		site.ConfigMode = req.ConfigMode
 	}
 
+	if req.LogRetentionDays != nil && site.ConfigMode == "managed" {
+		if *req.LogRetentionDays < 0 {
+			return buserr.New(constant.ErrInvalidParams)
+		}
+		site.LogRetentionDays = *req.LogRetentionDays
+	}
+
 	// 处理 Basic Auth 密码
 	if req.BasicAuth && req.BasicPassword != "" {
 		site.BasicPassword = req.BasicPassword
@@ -233,8 +254,17 @@ func (s *WebsiteService) Update(req dto.WebsiteUpdate) error {
 		site.BasicUser = ""
 	}
 
+	return s.saveWebsiteSettings(site)
+}
+
+// Called with websiteMutationMu held, including when certificate binding
+// changes the set of active HTTP/HTTPS listeners.
+func (s *WebsiteService) saveWebsiteSettings(site model.Website) error {
 	var rollback func() error
 	if site.Status == "running" && site.ConfigMode != "source" {
+		if err := s.checkWebsiteBindings(managedWebsiteBindings(site), site.ID); err != nil {
+			return err
+		}
 		var applyErr error
 		rollback, applyErr = s.applyConfigWithRollback(site)
 		if applyErr != nil {
@@ -256,6 +286,9 @@ func (s *WebsiteService) Update(req dto.WebsiteUpdate) error {
 }
 
 func (s *WebsiteService) Delete(id uint) error {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	site, err := s.websiteRepo.Get(repo.WithByID(id))
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
@@ -317,6 +350,7 @@ func (s *WebsiteService) SearchWithPage(req dto.WebsiteSearch) (int64, []dto.Web
 		configActive, configIssues := s.externalConfigState(site)
 		configuredCertificate := s.configuredCertificateSnapshot(site)
 		items = append(items, dto.WebsiteInfo{
+			Listeners:             websiteListeners(s.siteBindings(site)),
 			ID:                    site.ID,
 			PrimaryDomain:         site.PrimaryDomain,
 			Domains:               site.Domains,
@@ -379,6 +413,7 @@ func (s *WebsiteService) GetDetail(id uint) (*dto.WebsiteDetail, error) {
 		ErrorLog:              site.ErrorLog,
 		AccessLogPath:         site.AccessLogPath,
 		ErrorLogPath:          site.ErrorLogPath,
+		LogRetentionDays:      site.LogRetentionDays,
 		GzipEnable:            site.GzipEnable,
 		SecurityHeaders:       site.SecurityHeaders,
 		StaticCacheEnable:     site.StaticCacheEnable,
@@ -431,6 +466,12 @@ func redactWebsiteSecret(detail *dto.WebsiteDetail, site model.Website) {
 }
 
 func (s *WebsiteService) Enable(id uint) error {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+	return s.enable(id)
+}
+
+func (s *WebsiteService) enable(id uint) error {
 	site, err := s.websiteRepo.Get(repo.WithByID(id))
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
@@ -443,6 +484,10 @@ func (s *WebsiteService) Enable(id uint) error {
 	}
 	if site.Status == "running" {
 		return nil
+	}
+
+	if err := s.checkWebsiteBindings(managedWebsiteBindings(site), site.ID); err != nil {
+		return err
 	}
 
 	// 确保 nginx.conf 包含 conf.d
@@ -468,6 +513,9 @@ func (s *WebsiteService) Enable(id uint) error {
 }
 
 func (s *WebsiteService) Disable(id uint) error {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	site, err := s.websiteRepo.Get(repo.WithByID(id))
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
@@ -525,9 +573,9 @@ func (s *WebsiteService) GetSiteLog(req dto.WebsiteLogReq) (string, error) {
 	var logPath string
 	switch req.Type {
 	case "access":
-		logPath = s.getWebsiteLogPath(site, "access")
+		logPath = websiteLogPath(site, "access")
 	case "error":
-		logPath = s.getWebsiteLogPath(site, "error")
+		logPath = websiteLogPath(site, "error")
 	default:
 		return "", fmt.Errorf("invalid log type")
 	}
@@ -547,18 +595,36 @@ func (s *WebsiteService) GetSiteLog(req dto.WebsiteLogReq) (string, error) {
 	return output, nil
 }
 
-func (s *WebsiteService) getWebsiteLogPath(site model.Website, logType string) string {
+func websiteLogPath(site model.Website, logType string) string {
 	if logType == "error" && strings.TrimSpace(site.ErrorLogPath) != "" {
 		return strings.TrimSpace(site.ErrorLogPath)
 	}
 	if logType == "access" && strings.TrimSpace(site.AccessLogPath) != "" {
 		return strings.TrimSpace(site.AccessLogPath)
 	}
-	logDir := filepath.Join(global.CONF.Nginx.GetLogDir(), "sites")
-	if logType == "error" {
-		return filepath.Join(logDir, site.PrimaryDomain+".error.log")
+	suffix := "." + logType + ".log"
+	path := filepath.Join(managedWebsiteLogDir(), "by-alias", site.Alias+suffix)
+	// Existing Nginx workers keep writing the domain-based file until this
+	// particular site's configuration is next applied.
+	if site.LegacyLogName != "" {
+		legacy := filepath.Join(managedWebsiteLogDir(), site.LegacyLogName+suffix)
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return legacy
+		}
+		// nginx -t may already have opened the new log before a failed
+		// reload. Prefer the path in the configuration that survived rollback.
+		if site.ConfigMode == "managed" {
+			for _, conf := range managedNginxConfigCandidates(site) {
+				if content, err := os.ReadFile(conf); err == nil {
+					if strings.Contains(string(content), legacy) && !strings.Contains(string(content), path) {
+						return legacy
+					}
+					break
+				}
+			}
+		}
 	}
-	return filepath.Join(logDir, site.PrimaryDomain+".access.log")
+	return path
 }
 
 // --- 源码模式配置编辑 ---
@@ -595,6 +661,9 @@ func (s *WebsiteService) readSiteConfContent(site model.Website) (*dto.SiteConfC
 }
 
 func (s *WebsiteService) SaveSiteConfContent(req dto.SaveSiteConfReq) error {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	site, err := s.websiteRepo.Get(repo.WithByID(req.ID))
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
@@ -632,7 +701,7 @@ func (s *WebsiteService) SaveSiteConfContent(req dto.SaveSiteConfReq) error {
 	if err != nil {
 		return buserr.WithDetail(constant.ErrWebsiteExternalConfigInvalid, confPath, err)
 	}
-	if err := s.ensureWebsitePrimaryDomainAvailable(metadata.PrimaryDomain, site.ID); err != nil {
+	if err := s.checkWebsiteBindings(metadata.bindings, site.ID); err != nil {
 		return err
 	}
 	return s.saveSourceConfigTransaction(&site, confPath, original, []byte(req.Content), existed, mode, metadata)
@@ -682,6 +751,9 @@ func (s *WebsiteService) saveSourceConfigTransaction(
 	metadata nginxSiteMetadata,
 ) error {
 	ops := s.effectiveSourceConfigSaveOps()
+	if s.sourceSaveOps == nil || s.sourceSaveOps.nginxTest == nil {
+		ops.nginxTest = func() error { return s.testNginxBindings(metadata.bindings) }
+	}
 	if err := os.MkdirAll(filepath.Dir(confPath), 0o755); err != nil {
 		return fmt.Errorf("创建配置目录 %s: %w", filepath.Dir(confPath), err)
 	}
@@ -819,6 +891,9 @@ func (s *WebsiteService) getSiteConfWritePath(alias string) string {
 }
 
 func (s *WebsiteService) SwitchConfigMode(id uint, mode string) error {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	site, err := s.websiteRepo.Get(repo.WithByID(id))
 	if err != nil {
 		return buserr.New(constant.ErrRecordNotFound)
@@ -837,6 +912,9 @@ func (s *WebsiteService) SwitchConfigMode(id uint, mode string) error {
 	previousMode := site.ConfigMode
 	site.ConfigMode = mode
 	if mode == "managed" && site.Status == "running" {
+		if err := s.checkWebsiteBindings(managedWebsiteBindings(site), site.ID); err != nil {
+			return err
+		}
 		snaps, err := snapshotFiles(websiteRuntimePaths(site, true))
 		if err != nil {
 			return buserr.WithDetail(constant.ErrInternalServer, err.Error(), err)
@@ -1208,11 +1286,18 @@ func (s *WebsiteService) CheckHealth(id uint) (*dto.WebsiteHealthResp, error) {
 	if err != nil {
 		return nil, buserr.New(constant.ErrRecordNotFound)
 	}
-	domain := strings.TrimSpace(site.PrimaryDomain)
+	domain := strings.Trim(strings.TrimSpace(site.PrimaryDomain), "[]")
 	resp := &dto.WebsiteHealthResp{LastCheckedAt: time.Now()}
 	client := &http.Client{Timeout: 8 * time.Second}
-	for _, scheme := range []string{"http", "https"} {
-		url := scheme + "://" + domain
+	for _, listener := range websiteListeners(s.siteBindings(site)) {
+		scheme := "http"
+		if listener.SSL {
+			scheme = "https"
+			if resp.CertNotAfter == "" {
+				resp.CertNotAfter, resp.CertDaysLeft, resp.CertError = checkCert(domain, listener.Port)
+			}
+		}
+		url := scheme + "://" + net.JoinHostPort(domain, fmt.Sprint(listener.Port))
 		start := time.Now()
 		check := dto.WebsiteHealthCheck{URL: url}
 		r, err := client.Get(url)
@@ -1226,13 +1311,12 @@ func (s *WebsiteService) CheckHealth(id uint) (*dto.WebsiteHealthResp, error) {
 		}
 		resp.Checks = append(resp.Checks, check)
 	}
-	resp.CertNotAfter, resp.CertDaysLeft, resp.CertError = checkCert(domain)
 	return resp, nil
 }
 
-func checkCert(domain string) (string, int, string) {
+func checkCert(domain string, port int) (string, int, string) {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(domain, "443"), &tls.Config{ServerName: domain})
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(domain, fmt.Sprint(port)), &tls.Config{ServerName: domain})
 	if err != nil {
 		return "", 0, err.Error()
 	}
@@ -1305,7 +1389,7 @@ func (s *WebsiteService) DetectLogPaths(id uint) (*dto.WebsiteLogPathDetectResp,
 	if err != nil {
 		return nil, buserr.New(constant.ErrRecordNotFound)
 	}
-	names := []string{site.PrimaryDomain, site.Alias}
+	names := []string{site.Alias, site.LegacyLogName}
 	logDirs := []string{
 		global.CONF.Nginx.GetLogDir(),
 		filepath.Join(global.CONF.Nginx.GetLogDir(), "sites"),
@@ -1328,6 +1412,11 @@ func (s *WebsiteService) DetectLogPaths(id uint) (*dto.WebsiteLogPathDetectResp,
 			}
 		}
 	}
+	addIfExists("access", websiteLogPath(site, "access"))
+	addIfExists("error", websiteLogPath(site, "error"))
+	if site.ConfigMode != "source" {
+		return resp, nil
+	}
 	for _, dir := range logDirs {
 		for _, name := range names {
 			if strings.TrimSpace(name) == "" {
@@ -1347,7 +1436,7 @@ func (s *WebsiteService) GetLogAlerts(req dto.WebsiteLogAlertReq) ([]dto.Website
 	if err != nil {
 		return nil, buserr.New(constant.ErrRecordNotFound)
 	}
-	logPath := s.getWebsiteLogPath(site, "access")
+	logPath := websiteLogPath(site, "access")
 	cutoff := parseCutoff(req.TimeRange)
 	entries, err := parseAccessLog(logPath, cutoff, maxLinesForRange(req.TimeRange))
 	if err != nil {
@@ -1479,7 +1568,7 @@ func (s *WebsiteService) applyConfigWithRollback(site model.Website) (func() err
 		return s.reloadNginx()
 	}
 
-	if err := s.testNginxConfig(); err != nil {
+	if err := s.testNginxBindings(managedWebsiteBindings(site)); err != nil {
 		_ = restoreFiles()
 		return nil, buserr.WithDetail(constant.ErrNginxConfigTest, err.Error(), err)
 	}
@@ -1490,27 +1579,25 @@ func (s *WebsiteService) applyConfigWithRollback(site model.Website) (func() err
 	return rollback, nil
 }
 
-func (s *WebsiteService) testNginxConfig() error {
+func (s *WebsiteService) testNginxConfig() error { return s.testNginxBindings(nil) }
+
+func (s *WebsiteService) testNginxBindings(bindings []websiteBinding) error {
 	nc := global.CONF.Nginx
 	if !nc.IsInstalled() {
 		return fmt.Errorf("nginx not installed")
 	}
 
-	var output string
-	var err error
-	if nc.IsSystemMode() {
-		output, err = cmd.ExecWithOutput(nc.GetBinary(), "-t")
-	} else {
-		output, err = cmd.ExecWithOutput(nc.GetBinary(), "-p", nc.InstallDir, "-t")
+	args := []string{"-t"}
+	if !nc.IsSystemMode() {
+		args = []string{"-p", nc.InstallDir, "-t"}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, nc.GetBinary(), args...).CombinedOutput()
 	if err != nil {
-		errMsg := output
-		if errMsg == "" {
-			errMsg = err.Error()
-		}
-		return fmt.Errorf("%s", errMsg)
+		return fmt.Errorf("nginx -t: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-	return nil
+	return nginxBindingWarning(string(output), bindings)
 }
 
 func (s *WebsiteService) reloadNginx() error {
@@ -1552,7 +1639,7 @@ func (s *WebsiteService) writeHtpasswd(site model.Website) {
 }
 
 func domainToAlias(domain string) string {
-	alias := strings.ReplaceAll(domain, ".", "_")
+	alias := strings.ReplaceAll(strings.Trim(domain, "[]"), ".", "_")
 	alias = strings.ReplaceAll(alias, "*", "wildcard")
 	alias = strings.ReplaceAll(alias, ":", "_")
 	return alias

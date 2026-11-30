@@ -57,27 +57,33 @@ func resetCronLiveEntries() {
 
 func (s *CronjobService) Create(req dto.CronjobCreate) error {
 	job := &model.Cronjob{
-		Name:                   req.Name,
-		Type:                   req.Type,
-		Spec:                   req.Spec,
-		Status:                 constant.StatusEnable,
-		Script:                 req.Script,
-		URL:                    req.URL,
-		Website:                req.Website,
+		Name:    req.Name,
+		Type:    req.Type,
+		Spec:    req.Spec,
+		Status:  constant.StatusEnable,
+		Script:  req.Script,
+		URL:     req.URL,
+		Website: req.Website, WebsiteID: req.WebsiteID,
 		DBType:                 req.DBType,
 		DBName:                 req.DBName,
 		DBInstanceID:           req.DBInstanceID,
 		SourceDir:              req.SourceDir,
 		TargetAccountID:        req.TargetAccountID,
-		RetainCopies:           req.RetainCopies,
+		RetainCopies:           7,
 		ExclusionRules:         req.ExclusionRules,
 		CompressFormat:         req.CompressFormat,
 		EncryptPassword:        req.EncryptPassword,
-		DeleteLocalAfterUpload: req.DeleteLocalAfterUpload,
+		DeleteLocalAfterUpload: true,
 		PreCommand:             req.PreCommand,
 		PostCommand:            req.PostCommand,
 		ComposeName:            req.ComposeName,
 		ComposeOperation:       req.ComposeOperation,
+	}
+	if req.RetainCopies != nil {
+		job.RetainCopies = *req.RetainCopies
+	}
+	if req.DeleteLocalAfterUpload != nil {
+		job.DeleteLocalAfterUpload = *req.DeleteLocalAfterUpload
 	}
 	if err := s.validateJobConfig(job); err != nil {
 		return err
@@ -100,6 +106,7 @@ func (s *CronjobService) Update(req dto.CronjobUpdate) error {
 	if err := s.validateJobConfig(&updatedJob); err != nil {
 		return err
 	}
+	fields["website"], fields["website_id"] = updatedJob.Website, updatedJob.WebsiteID
 	wasEnabled := job.Status == constant.StatusEnable
 	s.removeCronJob(job)
 	if err := s.cronjobRepo.Update(req.ID, fields); err != nil {
@@ -124,12 +131,12 @@ func (s *CronjobService) Update(req dto.CronjobUpdate) error {
 
 func buildCronjobUpdate(job *model.Cronjob, req dto.CronjobUpdate) (map[string]interface{}, model.Cronjob) {
 	fields := map[string]interface{}{
-		"name":                      req.Name,
-		"type":                      req.Type,
-		"spec":                      req.Spec,
-		"script":                    req.Script,
-		"url":                       req.URL,
-		"website":                   req.Website,
+		"name":    req.Name,
+		"type":    req.Type,
+		"spec":    req.Spec,
+		"script":  req.Script,
+		"url":     req.URL,
+		"website": req.Website, "website_id": req.WebsiteID,
 		"db_type":                   req.DBType,
 		"db_name":                   req.DBName,
 		"db_instance_id":            req.DBInstanceID,
@@ -150,7 +157,7 @@ func buildCronjobUpdate(job *model.Cronjob, req dto.CronjobUpdate) (map[string]i
 	updatedJob.Spec = req.Spec
 	updatedJob.Script = req.Script
 	updatedJob.URL = req.URL
-	updatedJob.Website = req.Website
+	updatedJob.Website, updatedJob.WebsiteID = req.Website, req.WebsiteID
 	updatedJob.DBType = req.DBType
 	updatedJob.DBName = req.DBName
 	updatedJob.DBInstanceID = req.DBInstanceID
@@ -367,9 +374,11 @@ func (s *CronjobService) validateJobConfig(job *model.Cronjob) error {
 			return fmt.Errorf("database instance is empty")
 		}
 	case "website":
-		if strings.TrimSpace(job.Website) == "" {
-			return fmt.Errorf("website name is empty")
+		site, err := resolveBackupWebsite(job.WebsiteID, job.Website)
+		if err != nil {
+			return err
 		}
+		job.WebsiteID, job.Website = site.ID, site.PrimaryDomain
 	case "directory":
 		if strings.TrimSpace(job.SourceDir) == "" {
 			return fmt.Errorf("source directory is empty")
@@ -424,6 +433,12 @@ func (s *CronjobService) executeJob(job *model.Cronjob) {
 		status = constant.StatusFailed
 	}
 
+	if job.RetainCopies > 0 {
+		if err := NewIBackupService().CleanSuccessfulRecords(job.ID, job.RetainCopies); err != nil {
+			status = constant.StatusFailed
+			msg += "\nbackup retention failed: " + err.Error()
+		}
+	}
 	duration := time.Since(start).Seconds()
 	record := &model.CronjobRecord{
 		CronjobID: job.ID,
@@ -439,7 +454,6 @@ func (s *CronjobService) executeJob(job *model.Cronjob) {
 	s.notifyJobResult(job, status, msg)
 	if job.RetainCopies > 0 {
 		_ = s.cronjobRepo.CleanRecords(job.ID, int(job.RetainCopies))
-		_ = NewIBackupService().CleanSuccessfulRecords(job.ID, job.RetainCopies)
 	}
 }
 
@@ -556,33 +570,23 @@ func (s *CronjobService) execDatabaseBackup(job *model.Cronjob) (string, string,
 }
 
 func (s *CronjobService) backupOneDatabase(job *model.Cronjob, backupService IBackupService, instanceID uint, dbName string) (string, string, string) {
-	if job.TargetAccountID > 0 {
-		output, err := backupService.PerformDatabaseInstanceBackupWithOptions(instanceID, job.TargetAccountID, s.backupJobOptions(job))
-		return recordAccountBackup(backupService, "database", dbName, job, output, err)
-	}
-	dbService := NewIDatabaseService()
-	outFile, err := dbService.BackupInstance(instanceID)
-	if err != nil {
-		_ = backupService.CreateRecordForFile("database", dbName, 0, job.ID, "", 0, constant.StatusFailed, err.Error())
-		return fmt.Sprintf("backup failed: %v", err), constant.StatusFailed, ""
-	}
-	_ = backupService.CreateRecordForFile("database", dbName, 0, job.ID, outFile, 0, constant.StatusSuccess, outFile)
-	return fmt.Sprintf("backup saved: %s", outFile), constant.StatusSuccess, outFile
+	output, err := backupService.PerformDatabaseInstanceBackupWithOptions(instanceID, job.TargetAccountID, s.backupJobOptions(job))
+	return recordAccountBackup(backupService, "database", dbName, job, output, err)
 }
 
 func (s *CronjobService) execWebsiteBackup(job *model.Cronjob) (string, string, string) {
-	if job.Website == "" {
-		return "website name is empty", constant.StatusFailed, ""
-	}
 	backupService := NewIBackupService()
-	if job.TargetAccountID > 0 {
-		output, err := backupService.PerformBackupWithOptions("website", job.Website, "", "", job.TargetAccountID, s.backupJobOptions(job))
-		return recordAccountBackup(backupService, "website", job.Website, job, output, err)
+	if job.WebsiteID == 0 {
+		return recordAccountBackup(backupService, "website", job.Website, job, nil, fmt.Errorf("请为备份任务选择站点 ID"))
 	}
-	msg, status := s.localBackupTar(job, "website", job.Website, "")
-	file := extractBackupFile(msg)
-	_ = backupService.CreateRecordForFile("website", job.Website, 0, job.ID, file, 0, status, msg)
-	return msg, status, file
+	site, err := resolveBackupWebsite(job.WebsiteID, job.Website)
+	if err != nil {
+		return recordAccountBackup(backupService, "website", job.Website, job, &BackupOutput{WebsiteID: job.WebsiteID}, err)
+	}
+	opts := s.backupJobOptions(job)
+	opts.WebsiteID = site.ID
+	output, err := backupService.PerformBackupWithOptions("website", site.Alias, "", "", job.TargetAccountID, opts)
+	return recordAccountBackup(backupService, "website", site.Alias, job, output, err)
 }
 
 func (s *CronjobService) execDirectoryBackup(job *model.Cronjob) (string, string, string) {
@@ -592,9 +596,31 @@ func (s *CronjobService) execDirectoryBackup(job *model.Cronjob) (string, string
 	backupService := NewIBackupService()
 	name := filepath.Base(job.SourceDir)
 
+	if job.TargetAccountID != 0 {
+		account, err := backupService.GetAccount(job.TargetAccountID)
+		if err != nil {
+			return recordAccountBackup(backupService, "directory", name, job, &BackupOutput{}, err)
+		}
+		opts := s.backupJobOptions(job)
+		if directResticBackup(account, opts) {
+			var out *BackupOutput
+			log := &backupLog{}
+			hooks := runDirectoryBackupHooks(job.PreCommand, job.PostCommand, func() error {
+				var err error
+				out, err = backupRestic(account, job.SourceDir, "directory", true, opts, log)
+				return err
+			})
+			if out == nil {
+				out = &BackupOutput{}
+			}
+			out.Log = strings.TrimSpace(hooks.Log + "\n" + log.String())
+			return recordAccountBackup(backupService, "directory", name, job, out, hooks.Err)
+		}
+	}
+
 	var packMsg, packFile string
 	hooks := runDirectoryBackupHooks(job.PreCommand, job.PostCommand, func() error {
-		msg, status := s.localBackupTar(job, "directory", job.SourceDir, job.SourceDir)
+		msg, status := s.localBackupTar(job, job.SourceDir)
 		packMsg = msg
 		packFile = extractBackupFile(msg)
 		if status != constant.StatusSuccess {
@@ -626,8 +652,8 @@ func (s *CronjobService) execDirectoryBackup(job *model.Cronjob) (string, string
 		_ = backupService.CreateRecordFromOutput("directory", name, job.TargetAccountID, job.ID, output, constant.StatusFailed, backupFailureMessage(&BackupOutput{Log: log}, err))
 		return backupFailureMessage(&BackupOutput{Log: log}, err), constant.StatusFailed, packFile
 	}
-	_ = backupService.CreateRecordFromOutput("directory", name, job.TargetAccountID, job.ID, output, constant.StatusSuccess, log)
-	return log, constant.StatusSuccess, output.Path
+	output.Log = log
+	return recordAccountBackup(backupService, "directory", name, job, output, nil)
 }
 
 func (s *CronjobService) backupJobOptions(job *model.Cronjob) BackupJobOptions {
@@ -645,32 +671,18 @@ func recordAccountBackup(backupService IBackupService, backupType, name string, 
 		_ = backupService.CreateRecordFromOutput(backupType, name, job.TargetAccountID, job.ID, output, constant.StatusFailed, backupFailureMessage(output, err))
 		return backupFailureMessage(output, err), constant.StatusFailed, ""
 	}
-	_ = backupService.CreateRecordFromOutput(backupType, name, job.TargetAccountID, job.ID, output, constant.StatusSuccess, output.Log)
+	if err := backupService.CreateRecordFromOutput(backupType, name, job.TargetAccountID, job.ID, output, constant.StatusSuccess, output.Log); err != nil {
+		return fmt.Sprintf("save backup record: %v", err), constant.StatusFailed, output.Path
+	}
 	return output.Log, constant.StatusSuccess, output.Path
 }
 
-func (s *CronjobService) localBackupTar(job *model.Cronjob, backupType, name, sourceDir string) (string, string) {
-	backupDir := fmt.Sprintf("%s/backup/%s", global.CONF.System.DataDir, backupType)
+func (s *CronjobService) localBackupTar(job *model.Cronjob, sourceDir string) (string, string) {
+	backupDir := durableBackupDir("directory")
 	timestamp := time.Now().Format("20060102150405")
 
-	var tarDir string
-	if backupType == "website" {
-		websiteRepo := repo.NewIWebsiteRepo()
-		website, err := websiteRepo.Get(repo.WithByPrimaryDomain(name))
-		if err != nil || website.SiteDir == "" {
-			tarDir = fmt.Sprintf("/var/www/%s", name)
-		} else {
-			tarDir = website.SiteDir
-		}
-	} else {
-		tarDir = sourceDir
-	}
-
-	baseName := name
-	if backupType == "directory" {
-		baseName = filepath.Base(tarDir)
-	}
-	fileName := fmt.Sprintf("%s_%s_%s.tar.gz", backupType, baseName, timestamp)
+	tarDir := sourceDir
+	fileName := fmt.Sprintf("directory_%s_%s.tar.gz", filepath.Base(tarDir), timestamp)
 
 	outFile, err := archiveUtil.CreateArchive(archiveUtil.ArchiveOptions{
 		SourceDir:       tarDir,
@@ -702,16 +714,16 @@ func extractBackupFile(message string) string {
 
 func toCronjobInfo(j *model.Cronjob) *dto.CronjobInfo {
 	return &dto.CronjobInfo{
-		ID:                     j.ID,
-		CreatedAt:              j.CreatedAt,
-		Name:                   j.Name,
-		Type:                   j.Type,
-		Spec:                   j.Spec,
-		Status:                 j.Status,
-		EntryID:                j.EntryID,
-		Script:                 j.Script,
-		URL:                    j.URL,
-		Website:                j.Website,
+		ID:        j.ID,
+		CreatedAt: j.CreatedAt,
+		Name:      j.Name,
+		Type:      j.Type,
+		Spec:      j.Spec,
+		Status:    j.Status,
+		EntryID:   j.EntryID,
+		Script:    j.Script,
+		URL:       j.URL,
+		Website:   j.Website, WebsiteID: j.WebsiteID,
 		DBType:                 j.DBType,
 		DBName:                 j.DBName,
 		DBInstanceID:           j.DBInstanceID,

@@ -1,12 +1,20 @@
 import http from '@/api/http'
-import type { ExternalNginxSitePreview, NginxSiteImportResult, NginxSiteScanItem, SiteConfContent, WebsiteCertificateHealth } from '@/api/interface'
+import type { Website, ExternalNginxSitePreview, NginxSiteImportResult, NginxSiteScanItem, SiteConfContent, WebsiteCertificateHealth } from '@/api/interface'
 
 // --- 网站管理 ---
 export const searchWebsite = (params: { page: number; pageSize: number; info?: string; type?: string; status?: string }) => {
   return http.post('/websites/search', params)
 }
 
-export const createWebsite = (params: { primaryDomain: string; alias?: string; domains?: string; type: string; remark?: string; siteDir?: string; proxyPass?: string; configMode?: string; accessLogPath?: string; errorLogPath?: string; httpPort?: number; httpsPort?: number }) => {
+export function websitePorts(site: Website) {
+  return (site.listeners || []).map(listener => (listener.ssl ? 'HTTPS ' : 'HTTP ') + listener.port).join(' / ')
+}
+
+export function websiteLabel(site: Website) {
+  return [site.alias, site.primaryDomain, websitePorts(site)].filter(Boolean).join(' · ')
+}
+
+export const createWebsite = (params: { primaryDomain: string; alias?: string; domains?: string; type: string; remark?: string; siteDir?: string; proxyPass?: string; configMode?: string; accessLogPath?: string; errorLogPath?: string; httpPort?: number; httpsPort?: number; sslEnable?: boolean; certificateID?: number; httpConfig?: string }) => {
   return http.post<{ id: number; status: string; activationError?: string }>('/websites', params)
 }
 

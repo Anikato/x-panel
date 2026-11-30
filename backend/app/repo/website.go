@@ -75,8 +75,7 @@ func (r *WebsiteRepo) Create(item *model.Website) error {
 	return insertWebsite(getDB(), item)
 }
 
-// Reserve the domain and alias before preparing content. Both reservations
-// roll back if the directory or index cannot be prepared.
+// Reserve the alias before preparing content and roll back on preparation errors.
 func (r *WebsiteRepo) CreatePrepared(item *model.Website, prepare func() error) error {
 	return getDB().Transaction(func(tx *gorm.DB) error {
 		if err := insertWebsite(tx, item); err != nil {

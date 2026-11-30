@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -21,6 +20,7 @@ import (
 )
 
 type nginxSiteMetadata struct {
+	bindings      []websiteBinding
 	PrimaryDomain string
 	Domains       []string
 	Type          string
@@ -120,8 +120,12 @@ func parseNginxSiteMetadata(content string) (nginxSiteMetadata, error) {
 		for name := range domainSeen {
 			knownBefore[name] = struct{}{}
 		}
+		var listeners []nginxListener
 		var blockNames []string
 		for _, directive := range nginxDirectives(tokens[i+2 : end]) {
+			if len(directive) >= 2 && directive[0] == "listen" {
+				listeners = append(listeners, parseListenDirective(directive[1:]))
+			}
 			applyNginxDirective(&metadata, directive, domainSeen)
 			if len(directive) >= 2 && strings.EqualFold(directive[0], "server_name") {
 				for _, domain := range directive[1:] {
@@ -131,6 +135,10 @@ func parseNginxSiteMetadata(content string) (nginxSiteMetadata, error) {
 				}
 			}
 		}
+		if len(listeners) == 0 {
+			listeners = []nginxListener{{"0.0.0.0", 80, false}}
+		}
+		metadata.bindings = append(metadata.bindings, listenerBindings(blockNames, listeners)...)
 		if len(blockNames) > 0 && len(knownBefore) > 0 && !nginxNamesOverlap(knownBefore, blockNames) {
 			disjointNames = true
 		}
@@ -206,8 +214,9 @@ func applyNginxDirective(metadata *nginxSiteMetadata, directive []string, domain
 			metadata.Domains = append(metadata.Domains, domain)
 		}
 	case "listen":
-		port, ssl := nginxListen(values)
-		if ssl {
+		listener := parseListenDirective(values)
+		port := listener.port
+		if listener.ssl {
 			metadata.SSL = true
 			if metadata.HTTPSPort == 0 {
 				metadata.HTTPSPort = port
@@ -258,35 +267,7 @@ func validNginxServerName(value string) bool {
 	if strings.ContainsAny(value, " /{};") {
 		return false
 	}
-	return net.ParseIP(value) != nil || strings.Contains(value, ".")
-}
-
-func nginxListen(values []string) (int, bool) {
-	ssl := false
-	for _, value := range values {
-		if strings.EqualFold(value, "ssl") {
-			ssl = true
-		}
-	}
-	port := 0
-	if len(values) > 0 && !strings.HasPrefix(values[0], "unix:") {
-		address := values[0]
-		if parsed, err := strconv.Atoi(address); err == nil {
-			port = parsed
-		} else if _, value, err := net.SplitHostPort(address); err == nil {
-			port, _ = strconv.Atoi(value)
-		} else if index := strings.LastIndex(address, ":"); index >= 0 {
-			port, _ = strconv.Atoi(address[index+1:])
-		}
-	}
-	if port == 0 {
-		if ssl {
-			port = 443
-		} else {
-			port = 80
-		}
-	}
-	return port, ssl
+	return net.ParseIP(strings.Trim(value, "[]")) != nil || strings.Contains(value, ".")
 }
 
 func setNginxPath(target *string, value, directive string, metadata *nginxSiteMetadata) {
@@ -430,6 +411,9 @@ func (s *WebsiteService) InspectExternalNginxSite(path string) (*dto.ExternalNgi
 }
 
 func (s *WebsiteService) CreateExternalNginxSite(req dto.ExternalNginxSiteCreateReq) (*model.Website, error) {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	canonical, metadata, err := s.inspectExternalNginxSite(req.Path)
 	if err != nil {
 		return nil, err
@@ -437,16 +421,20 @@ func (s *WebsiteService) CreateExternalNginxSite(req dto.ExternalNginxSiteCreate
 	if existing, _ := s.websiteRepo.Get(repo.WithByNginxConfPath(canonical)); existing.ID > 0 {
 		return nil, buserr.New(constant.ErrWebsiteExternalConfigDuplicate)
 	}
-	if err := s.ensureWebsitePrimaryDomainAvailable(metadata.PrimaryDomain, 0); err != nil {
+	if err := s.checkWebsiteBindings(metadata.bindings, 0); err != nil {
 		return nil, err
 	}
 
-	alias := strings.TrimSpace(req.Alias)
-	if alias == "" {
-		alias = domainToAlias(metadata.PrimaryDomain)
+	port := metadata.HTTPSPort
+	if port == 0 {
+		port = metadata.HTTPPort
 	}
-	if existing, _ := s.websiteRepo.Get(repo.WithByAlias(alias)); existing.ID > 0 {
-		return nil, buserr.WithDetail(constant.ErrRecordExist, "alias already exists: "+alias, nil)
+	if port == 0 {
+		port = 80
+	}
+	alias, err := s.availableAlias(req.Alias, metadata.PrimaryDomain, port)
+	if err != nil {
+		return nil, err
 	}
 
 	site := model.Website{
@@ -472,6 +460,9 @@ func (s *WebsiteService) CreateExternalNginxSite(req dto.ExternalNginxSiteCreate
 }
 
 func (s *WebsiteService) RefreshExternalNginxSite(id uint) (*model.Website, error) {
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+
 	site, err := s.websiteRepo.Get(repo.WithByID(id))
 	if err != nil {
 		return nil, buserr.New(constant.ErrRecordNotFound)
@@ -483,7 +474,7 @@ func (s *WebsiteService) RefreshExternalNginxSite(id uint) (*model.Website, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureWebsitePrimaryDomainAvailable(metadata.PrimaryDomain, site.ID); err != nil {
+	if err := s.checkWebsiteBindings(metadata.bindings, site.ID); err != nil {
 		return nil, err
 	}
 
@@ -500,18 +491,20 @@ func (s *WebsiteService) RefreshExternalNginxSite(id uint) (*model.Website, erro
 	return &site, nil
 }
 
-func (s *WebsiteService) ensureWebsitePrimaryDomainAvailable(primaryDomain string, exceptID uint) error {
-	existing, _ := s.websiteRepo.Get(repo.WithByPrimaryDomain(primaryDomain))
-	if existing.ID > 0 && existing.ID != exceptID {
-		return buserr.New(constant.ErrWebsiteDomainExist)
-	}
-	return nil
-}
-
 func (s *WebsiteService) synchronizeSourceSiteMetadata(site model.Website) model.Website {
 	if site.ConfigMode != "source" {
 		return site
 	}
+	websiteMutationMu.Lock()
+	defer websiteMutationMu.Unlock()
+	current, err := s.websiteRepo.Get(repo.WithByID(site.ID))
+	if err != nil {
+		return site
+	}
+	if current.ConfigMode != "source" {
+		return current
+	}
+	site = current
 	confPath, err := s.resolveSiteConfPath(site)
 	if err != nil {
 		return site
@@ -521,7 +514,7 @@ func (s *WebsiteService) synchronizeSourceSiteMetadata(site model.Website) model
 		return site
 	}
 	metadata, err := parseNginxSiteMetadata(string(content))
-	if err != nil || s.ensureWebsitePrimaryDomainAvailable(metadata.PrimaryDomain, site.ID) != nil {
+	if err != nil || s.checkWebsiteBindings(metadata.bindings, site.ID) != nil {
 		return site
 	}
 
@@ -680,15 +673,9 @@ func (s *WebsiteService) nginxScanItem(path string, metadata nginxSiteMetadata) 
 			item.Warnings = append(item.Warnings, nginxSiteDirMissingWarning)
 		}
 	}
-	if existing, _ := s.websiteRepo.Get(repo.WithByPrimaryDomain(metadata.PrimaryDomain)); existing.ID > 0 {
+	if err := s.checkWebsiteBindings(metadata.bindings, 0); err != nil {
 		item.Importable = false
-		item.Reason = "主域名已在面板中"
-		return item
-	}
-	alias := domainToAlias(metadata.PrimaryDomain)
-	if existing, _ := s.websiteRepo.Get(repo.WithByAlias(alias)); existing.ID > 0 {
-		item.Importable = false
-		item.Reason = "别名已存在"
+		item.Reason = err.Error()
 	}
 	return item
 }

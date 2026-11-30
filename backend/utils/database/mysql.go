@@ -200,8 +200,12 @@ func (c *MysqlClient) DeleteUser(username string, permissions ...string) error {
 	return nil
 }
 
+func (c *MysqlClient) BackupTo(database string, out io.Writer) error {
+	return c.runClient("mysqldump", nil, out, "--single-transaction", "--", database)
+}
+
 func (c *MysqlClient) Backup(database, outFile string) error {
-	return c.runClient("mysqldump", nil, "--single-transaction", "--result-file="+outFile, "--", database)
+	return c.runClient("mysqldump", nil, nil, "--single-transaction", "--result-file="+outFile, "--", database)
 }
 
 func (c *MysqlClient) Restore(database, inFile string) error {
@@ -217,10 +221,10 @@ func (c *MysqlClient) Restore(database, inFile string) error {
 	}
 	defer f.Close()
 
-	return c.runClient("mysql", f, "--", database)
+	return c.runClient("mysql", f, nil, "--", database)
 }
 
-func (c *MysqlClient) runClient(program string, stdin io.Reader, options ...string) error {
+func (c *MysqlClient) runClient(program string, stdin io.Reader, stdout io.Writer, options ...string) error {
 	var args []string
 	if c.Password != "" {
 		if strings.ContainsRune(c.Password, '\x00') {
@@ -251,11 +255,7 @@ func (c *MysqlClient) runClient(program string, stdin io.Reader, options ...stri
 	}
 	command := exec.Command(program, append(args, options...)...)
 	command.Stdin = stdin
-	output, err := command.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s: %w: %s", program, err, output)
-	}
-	return nil
+	return runDatabaseCommand(command, stdout)
 }
 
 func (c *MysqlClient) loadDatabaseUser(database string) (string, string) {

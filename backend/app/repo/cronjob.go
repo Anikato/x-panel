@@ -31,7 +31,20 @@ func (r *CronjobRepo) Create(job *model.Cronjob) error {
 	if err := protectCronjob(&stored); err != nil {
 		return err
 	}
-	if err := global.DB.Create(&stored).Error; err != nil {
+	// GORM substitutes database defaults for zero-valued struct fields on INSERT.
+	// Apply explicit "keep local" and "external retention" choices in the same transaction.
+	err := global.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&stored).Error; err != nil {
+			return err
+		}
+		if stored.RetainCopies == job.RetainCopies && stored.DeleteLocalAfterUpload == job.DeleteLocalAfterUpload {
+			return nil
+		}
+		stored.RetainCopies = job.RetainCopies
+		stored.DeleteLocalAfterUpload = job.DeleteLocalAfterUpload
+		return tx.Model(&stored).UpdateColumns(map[string]interface{}{"retain_copies": job.RetainCopies, "delete_local_after_upload": job.DeleteLocalAfterUpload}).Error
+	})
+	if err != nil {
 		return err
 	}
 	*job = stored

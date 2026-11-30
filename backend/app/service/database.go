@@ -1,7 +1,9 @@
 package service
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"xpanel/buserr"
 	"xpanel/constant"
 	"xpanel/global"
+	archiveUtil "xpanel/utils/backup"
 	dbUtil "xpanel/utils/database"
 )
 
@@ -512,24 +515,45 @@ func (s *DatabaseService) BackupInstance(id uint) (string, error) {
 	if err := os.MkdirAll(backupDir, 0750); err != nil {
 		return "", buserr.WithDetail(constant.ErrInternalServer, err.Error(), err)
 	}
-	timestamp := time.Now().Format("20060102150405")
-	outFile, err := reserveDatabaseBackup(backupDir, instance, server.Type, timestamp)
+	return writeDatabaseBackup(backupDir, instance, server, time.Now().Format("20060102150405"), "")
+}
+
+func writeDatabaseBackup(dir string, instance *model.DatabaseInstance, server *model.DatabaseServer, timestamp, password string) (string, error) {
+	// Keep native file output for legacy dumps. Password-protected exports stream directly
+	// into age, so an interrupted export cannot leave a plaintext dump behind.
+	if password == "" {
+		path, err := reserveDatabaseBackup(dir, instance, server.Type, timestamp)
+		if err != nil {
+			return "", err
+		}
+		if err := dumpDatabase(server, instance.Name, path, nil); err != nil {
+			_ = os.Remove(path)
+			return "", err
+		}
+		return path, nil
+	}
+	dst, err := os.CreateTemp(dir, databaseBackupPattern(instance, server.Type, timestamp)+".age")
 	if err != nil {
 		return "", err
 	}
-	if err := dumpDatabase(server, instance.Name, outFile); err != nil {
-		_ = os.Remove(outFile)
+	encErr := archiveUtil.EncryptDatabase(dst, password, func(out io.Writer) error { return dumpDatabase(server, instance.Name, "", out) })
+	if err := errors.Join(encErr, dst.Close()); err != nil {
+		_ = os.Remove(dst.Name())
 		return "", err
 	}
-	return outFile, nil
+	return dst.Name(), nil
 }
 
-func reserveDatabaseBackup(dir string, instance *model.DatabaseInstance, dbType, timestamp string) (string, error) {
+func databaseBackupPattern(instance *model.DatabaseInstance, dbType, timestamp string) string {
 	ext := ".sql"
 	if dbType == "postgresql" {
 		ext = ".dump"
 	}
-	file, err := os.CreateTemp(dir, fmt.Sprintf("db_%d_%s_%s_*%s", instance.ID, filepath.Base(instance.Name), timestamp, ext))
+	return fmt.Sprintf("db_%d_%s_%s_*%s", instance.ID, filepath.Base(instance.Name), timestamp, ext)
+}
+
+func reserveDatabaseBackup(dir string, instance *model.DatabaseInstance, dbType, timestamp string) (string, error) {
+	file, err := os.CreateTemp(dir, databaseBackupPattern(instance, dbType, timestamp))
 	if err != nil {
 		return "", err
 	}
@@ -540,25 +564,29 @@ func reserveDatabaseBackup(dir string, instance *model.DatabaseInstance, dbType,
 	return file.Name(), nil
 }
 
-func dumpDatabase(server *model.DatabaseServer, name, path string) error {
+func dumpDatabase(server *model.DatabaseServer, name, path string, out io.Writer) error {
+	var client interface {
+		Backup(string, string) error
+		BackupTo(string, io.Writer) error
+		Close()
+	}
+	var err error
 	switch server.Type {
 	case "mysql":
-		client, err := dbUtil.NewMysqlClient(server.Address, server.Port, server.Username, server.Password)
-		if err != nil {
-			return err
-		}
-		defer client.Close()
-		return client.Backup(name, path)
+		client, err = dbUtil.NewMysqlClient(server.Address, server.Port, server.Username, server.Password)
 	case "postgresql":
-		client, err := dbUtil.NewPostgresClient(server.Address, server.Port, server.Username, server.Password)
-		if err != nil {
-			return err
-		}
-		defer client.Close()
-		return client.Backup(name, path)
+		client, err = dbUtil.NewPostgresClient(server.Address, server.Port, server.Username, server.Password)
 	default:
 		return fmt.Errorf("unsupported database type: %s", server.Type)
 	}
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if out != nil {
+		return client.BackupTo(name, out)
+	}
+	return client.Backup(name, path)
 }
 
 func (s *DatabaseService) BackupInstanceAsync(id uint) (*FileTaskStatus, error) {
@@ -580,14 +608,14 @@ func (s *DatabaseService) BackupInstanceAsync(id uint) (*FileTaskStatus, error) 
 		},
 		FailedTitle: fmt.Sprintf("数据库「%s」备份失败", instance.Name),
 	}, func() error {
-		file, err := s.BackupInstance(id)
+		backupSvc := NewIBackupService()
+		output, err := backupSvc.PerformDatabaseInstanceBackupWithOptions(id, 0, BackupJobOptions{})
 		if err != nil {
-			_ = NewIBackupService().CreateRecordForFile("database", instance.Name, 0, 0, "", 0, constant.StatusFailed, err.Error())
+			_ = backupSvc.CreateRecordFromOutput("database", instance.Name, 0, 0, output, constant.StatusFailed, err.Error())
 			return err
 		}
-		outFile = file
-		_ = NewIBackupService().CreateRecordForFile("database", instance.Name, 0, 0, file, 0, constant.StatusSuccess, file)
-		return nil
+		outFile = output.Path
+		return backupSvc.CreateRecordFromOutput("database", instance.Name, 0, 0, output, constant.StatusSuccess, output.Log)
 	})
 	return task, nil
 }
@@ -616,6 +644,12 @@ func (s *DatabaseService) RestoreInstance(req dto.DatabaseInstanceRestore) error
 			return buserr.WithDetail(constant.ErrInvalidParams, err.Error(), err)
 		}
 	}
+
+	inFile, releasePlain, err := archiveUtil.OpenDatabaseBackup(inFile, req.Password)
+	if err != nil {
+		return buserr.WithDetail(constant.ErrInvalidParams, err.Error(), err)
+	}
+	defer releasePlain()
 
 	instance, err := s.repo.GetInstance(req.ID)
 	if err != nil {

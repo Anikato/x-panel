@@ -328,6 +328,7 @@ func Setup(mode string) *gin.Engine {
 		privateGroup.POST("/backup", api.CreateBackup)
 		privateGroup.POST("/backup/records/search", api.SearchBackupRecords)
 		privateGroup.POST("/backup/records/del", api.DeleteBackupRecord)
+		privateGroup.POST("/backup/records/download", api.DownloadBackupRecord)
 		privateGroup.POST("/backup/storage/list", api.ListStorageObjects)
 		privateGroup.POST("/backup/storage/read", api.ReadStorageObject)
 		privateGroup.POST("/backup/storage/save", api.SaveStorageObject)

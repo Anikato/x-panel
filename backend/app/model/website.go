@@ -2,7 +2,7 @@ package model
 
 type Website struct {
 	BaseModel
-	PrimaryDomain string `gorm:"not null;uniqueIndex" json:"primaryDomain"`
+	PrimaryDomain string `gorm:"not null" json:"primaryDomain"`
 	Domains       string `gorm:"type:text" json:"domains"`
 	Alias         string `gorm:"not null;uniqueIndex" json:"alias"`
 	Type          string `gorm:"not null;default:static" json:"type"`    // static | reverse_proxy
@@ -49,10 +49,12 @@ type Website struct {
 	Redirects string `gorm:"type:text" json:"redirects"`
 
 	// Logs
-	AccessLog     bool   `gorm:"default:true" json:"accessLog"`
-	ErrorLog      bool   `gorm:"default:true" json:"errorLog"`
-	AccessLogPath string `json:"accessLogPath"`
-	ErrorLogPath  string `json:"errorLogPath"`
+	AccessLog        bool   `gorm:"default:true" json:"accessLog"`
+	ErrorLog         bool   `gorm:"default:true" json:"errorLog"`
+	AccessLogPath    string `json:"accessLogPath"`
+	ErrorLogPath     string `json:"errorLogPath"`
+	LegacyLogName    string `json:"-"`
+	LogRetentionDays int32  `gorm:"not null;default:0" json:"logRetentionDays"`
 
 	// Upstream block (for reverse proxy load balancing)
 	Upstream string `gorm:"type:text" json:"upstream"`

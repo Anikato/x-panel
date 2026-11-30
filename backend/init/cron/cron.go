@@ -32,6 +32,10 @@ func Init() {
 		}
 	}
 
+	// 定期发现新站点，logrotate 的状态文件确保每个日志每天只轮转一次。
+	global.CRON.AddFunc("5 * * * *", service.RotateWebsiteLogs)
+	go service.RotateWebsiteLogs()
+
 	// 每天凌晨 2 点检查证书续期
 	global.CRON.AddFunc("0 2 * * *", func() {
 		service.AutoRenewCerts()

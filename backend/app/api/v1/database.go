@@ -234,7 +234,7 @@ func (a *DatabaseAPI) SyncDatabaseInstances(c *gin.Context) {
 
 func isSupportedDatabaseRestoreFile(fileName string) bool {
 	lower := strings.ToLower(fileName)
-	suffixes := []string{".sql", ".sql.gz", ".zip", ".tar", ".tar.gz", ".dump"}
+	suffixes := []string{".sql", ".sql.gz", ".zip", ".tar", ".tar.gz", ".dump", ".dump.age", ".sql.age"}
 	for _, suffix := range suffixes {
 		if strings.HasSuffix(lower, suffix) {
 			return true

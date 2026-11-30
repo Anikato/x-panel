@@ -83,6 +83,7 @@ type TimeSeriesPoint struct {
 // ---- Nginx 日志分析（全局/按配置文件） ----
 
 type NginxDetectedSite struct {
+	Listener  string `json:"listener,omitempty"`
 	Name      string `json:"name"`
 	AccessLog string `json:"accessLog"`
 	ErrorLog  string `json:"errorLog"`

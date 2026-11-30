@@ -207,6 +207,21 @@ func (a *BackupAPI) UploadStorageObject(c *gin.Context) {
 	helper.SuccessWithOutData(c)
 }
 
+func (a *BackupAPI) DownloadBackupRecord(c *gin.Context) {
+	var req dto.OperateByID
+	if err := helper.CheckBindAndValidate(&req, c); err != nil {
+		helper.ErrorWithDetail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	tmp, release, err := backupService.PrepareRecordFile(req.ID, "")
+	if err != nil {
+		helper.HandleError(c, err)
+		return
+	}
+	defer release()
+	c.FileAttachment(tmp, path.Base(tmp))
+}
+
 func (a *BackupAPI) DownloadStorageObject(c *gin.Context) {
 	var req dto.BackupStorageReq
 	if err := helper.CheckBindAndValidate(&req, c); err != nil {

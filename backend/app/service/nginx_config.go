@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,11 @@ func (g *NginxConfigGenerator) Generate(site model.Website) (string, error) {
 	var b strings.Builder
 
 	domains := g.collectDomains(site)
+	for i, name := range domains {
+		if ip := net.ParseIP(strings.Trim(name, "[]")); ip != nil && strings.Contains(name, ":") {
+			domains[i] = "[" + ip.String() + "]"
+		}
+	}
 	serverName := strings.Join(domains, " ")
 
 	hasSSL := site.SSLEnable && site.CertificateID > 0
@@ -45,8 +51,7 @@ func (g *NginxConfigGenerator) Generate(site model.Website) (string, error) {
 	}
 
 	needsHTTPRedirect := hasSSL && site.HttpConfig == "HTTPSRedirect"
-	needsHTTPBlock := !hasSSL || site.HttpConfig == "httpOnly" || site.HttpConfig == "HTTPAlso" || site.HttpConfig == "HTTPSRedirect"
-	needsHTTPSBlock := hasSSL && site.HttpConfig != "httpOnly"
+	httpPort, httpsPort := managedWebsitePorts(site)
 
 	// Upstream block (before server blocks)
 	if site.Upstream != "" {
@@ -64,30 +69,35 @@ func (g *NginxConfigGenerator) Generate(site model.Website) (string, error) {
 		g.writeListenHTTP(&b, site)
 		fmt.Fprintf(&b, "    server_name %s;\n", serverName)
 		b.WriteString("\n")
+		g.writeSiteLogs(&b, site)
 		g.writeACMEChallengeBlock(&b)
 		// A server-level return runs before location matching, so the ACME
 		// location above would never see the challenge request.
 		b.WriteString("    location / {\n")
-		b.WriteString("        return 301 https://$host$request_uri;\n")
+		authority := "$host"
+		if httpsPort != 443 {
+			authority += fmt.Sprintf(":%d", httpsPort)
+		}
+		fmt.Fprintf(&b, "        return 301 https://%s$request_uri;\n", authority)
 		b.WriteString("    }\n")
 		b.WriteString("}\n\n")
 	}
 
 	// HTTP-only server block (when no SSL, or HTTPAlso)
-	if needsHTTPBlock && !needsHTTPRedirect {
+	if httpPort > 0 && !needsHTTPRedirect {
 		b.WriteString("server {\n")
 		g.writeListenHTTP(&b, site)
 		fmt.Fprintf(&b, "    server_name %s;\n", serverName)
 		b.WriteString("\n")
 		g.writeServerBody(&b, site, false, "", "")
 		b.WriteString("}\n")
-		if needsHTTPSBlock {
+		if httpsPort > 0 {
 			b.WriteString("\n")
 		}
 	}
 
 	// HTTPS server block
-	if needsHTTPSBlock {
+	if httpsPort > 0 {
 		b.WriteString("server {\n")
 		g.writeListenHTTPS(&b, site)
 		fmt.Fprintf(&b, "    server_name %s;\n", serverName)
@@ -347,20 +357,24 @@ func (g *NginxConfigGenerator) writeStaticCacheBlock(b *strings.Builder, site mo
 	b.WriteString("    }\n\n")
 }
 
-func (g *NginxConfigGenerator) writeServerBody(b *strings.Builder, site model.Website, isHTTPS bool, certPath, keyPath string) {
+func (g *NginxConfigGenerator) writeSiteLogs(b *strings.Builder, site model.Website) {
 	logDir := g.getSiteLogDir()
 	if site.AccessLog {
-		fmt.Fprintf(b, "    access_log %s/%s.access.log xpanel;\n", logDir, site.PrimaryDomain)
+		fmt.Fprintf(b, "    access_log %s/%s.access.log xpanel;\n", logDir, site.Alias)
 	} else {
 		b.WriteString("    access_log off;\n")
 	}
 	if site.ErrorLog {
-		fmt.Fprintf(b, "    error_log %s/%s.error.log;\n", logDir, site.PrimaryDomain)
+		fmt.Fprintf(b, "    error_log %s/%s.error.log;\n", logDir, site.Alias)
 	} else {
 		b.WriteString("    error_log /dev/null;\n")
 	}
 	b.WriteString("\n")
 
+}
+
+func (g *NginxConfigGenerator) writeServerBody(b *strings.Builder, site model.Website, isHTTPS bool, certPath, keyPath string) {
+	g.writeSiteLogs(b, site)
 	g.writeACMEChallengeBlock(b)
 
 	// Basic auth
@@ -453,11 +467,18 @@ func (g *NginxConfigGenerator) writeACMEChallengeBlock(b *strings.Builder) {
 	b.WriteString("    }\n\n")
 }
 
-func (g *NginxConfigGenerator) writeStaticSite(b *strings.Builder, site model.Website) {
-	siteDir := site.SiteDir
-	if siteDir == "" {
-		siteDir = fmt.Sprintf("/var/www/%s", site.PrimaryDomain)
+func websiteStaticRoot(site model.Website) string {
+	if site.SiteDir != "" {
+		return site.SiteDir
 	}
+	if site.LegacyLogName != "" {
+		return filepath.Join("/var/www", site.PrimaryDomain)
+	}
+	return filepath.Join("/var/www", site.Alias)
+}
+
+func (g *NginxConfigGenerator) writeStaticSite(b *strings.Builder, site model.Website) {
+	siteDir := websiteStaticRoot(site)
 	indexFile := site.IndexFile
 	if indexFile == "" {
 		indexFile = "index.html index.htm"
@@ -555,9 +576,13 @@ func (g *NginxConfigGenerator) getSSLDir() string {
 }
 
 func (g *NginxConfigGenerator) getSiteLogDir() string {
-	logDir := filepath.Join(global.CONF.Nginx.GetLogDir(), "sites")
+	logDir := filepath.Join(managedWebsiteLogDir(), "by-alias")
 	os.MkdirAll(logDir, 0755)
 	return logDir
+}
+
+func managedWebsiteLogDir() string {
+	return filepath.Join(global.CONF.Nginx.GetLogDir(), "sites")
 }
 
 func (g *NginxConfigGenerator) getHtpasswdPath(site model.Website) string {

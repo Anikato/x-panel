@@ -175,7 +175,7 @@
       </template>
     </el-dialog>
     <!-- Restore Dialog -->
-    <el-dialog v-model="restoreDialog" :title="t('database.restore')" width="500px" destroy-on-close>
+    <el-dialog v-model="restoreDialog" @closed="restoreForm.password = ''" :title="t('database.restore')" width="500px" destroy-on-close>
       <el-form label-width="100px">
         <el-form-item :label="t('database.dbName')">
           <el-input :model-value="restoreForm.dbName" disabled />
@@ -186,7 +186,7 @@
             <el-upload
               :auto-upload="false"
               :show-file-list="false"
-              accept=".sql,.gz,.zip,.tar,.dump"
+              accept=".sql,.gz,.zip,.tar,.dump,.age"
               :on-change="handleRestoreFileChange"
             >
               <el-button :icon="Upload" :loading="restoreUploading">
@@ -212,10 +212,13 @@
             />
           </el-select>
         </el-form-item>
+        <el-form-item v-if="encryptedRestore" :label="t('cronjob.encryptPassword')" required>
+          <el-input v-model="restoreForm.password" type="password" autocomplete="off" show-password />
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="restoreDialog = false">{{ t('commons.cancel') }}</el-button>
-        <el-button type="primary" :loading="restoring" @click="submitRestore">{{ t('commons.confirm') }}</el-button>
+        <el-button type="primary" :disabled="encryptedRestore && !restoreForm.password" :loading="restoring" @click="submitRestore">{{ t('commons.confirm') }}</el-button>
       </template>
     </el-dialog>
 
@@ -267,7 +270,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, defineExpose } from 'vue'
+import { ref, computed, reactive, onMounted, defineExpose } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Upload } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
@@ -340,6 +343,7 @@ const loadBackupSummary = async (inst: DatabaseInstance) => {
       pageSize: 1,
       type: 'database',
       name: inst.name,
+      dbInstanceID: inst.id,
       status: 'Success',
     })
     inst._backupTotal = res.data.total || 0
@@ -370,6 +374,7 @@ const formatTime = (time?: string) => {
 }
 
 const fullRecordPath = (row: BackupRecord) => {
+  if (row.snapshotID && row.snapshotPath) return `${row.snapshotID}:${row.snapshotPath}`
   if (!row.fileName) return ''
   if (!row.fileDir || row.fileDir === '.') return row.fileName
   return `${row.fileDir.replace(/\/$/, '')}/${row.fileName}`
@@ -549,8 +554,12 @@ const restoreDialog = ref(false)
 const restoring = ref(false)
 const restoreUploading = ref(false)
 const restoreUploadProgress = ref(0)
-const restoreForm = reactive({ id: 0, dbName: '', file: '', backupRecordID: undefined as number | undefined })
+const restoreForm = reactive({ id: 0, dbName: '', file: '', password: '', backupRecordID: undefined as number | undefined })
 const backupRecords = ref<BackupRecord[]>([])
+const encryptedRestore = computed(() => {
+  const file = backupRecords.value.find(r => r.id === restoreForm.backupRecordID)?.fileName || restoreForm.file.trim()
+  return file.toLowerCase().endsWith('.age')
+})
 let restoreServer: DatabaseServer | null = null
 
 const openRestore = async (server: DatabaseServer, inst: DatabaseInstance) => {
@@ -568,6 +577,7 @@ const openRestore = async (server: DatabaseServer, inst: DatabaseInstance) => {
       pageSize: 50,
       type: 'database',
       name: inst.name,
+      dbInstanceID: inst.id,
       status: 'Success',
     })
     backupRecords.value = res.data.items || []
@@ -610,6 +620,7 @@ const submitRestore = async () => {
       id: restoreForm.id,
       file: restoreForm.file.trim() || undefined,
       backupRecordID: restoreForm.backupRecordID,
+      password: encryptedRestore.value ? restoreForm.password : undefined,
     })
     if (res.data?.taskID) {
       ElMessage.info(t('database.restoreTaskStarted'))
@@ -624,7 +635,7 @@ const submitRestore = async () => {
 
 const formatBackupRecord = (record: BackupRecord) => {
   const time = record.createdAt ? new Date(record.createdAt).toLocaleString() : '-'
-  return `${record.fileName} (${time})`
+  return `${record.fileName} (${time})${record.dbInstanceID ? '' : ' · ' + t('backup.legacyDatabase')}`
 }
 
 // Backup
@@ -672,6 +683,7 @@ const loadBackupHistory = async () => {
       pageSize: historyPager.pageSize,
       type: 'database',
       name: backupHistoryForm.dbName,
+      dbInstanceID: backupHistoryForm.id,
     })
     historyRecords.value = res.data.items || []
     historyPager.total = res.data.total || 0
@@ -685,6 +697,13 @@ const restoreFromHistory = async (record: BackupRecord) => {
   restoreForm.dbName = backupHistoryForm.dbName
   restoreForm.file = ''
   restoreForm.backupRecordID = record.id
+  restoreForm.password = ''
+  backupRecords.value = [record]
+  if (encryptedRestore.value) {
+    backupHistoryDialog.value = false
+    restoreDialog.value = true
+    return
+  }
   const ok = await submitRestore()
   if (ok) backupHistoryDialog.value = false
 }

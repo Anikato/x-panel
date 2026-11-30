@@ -1,6 +1,8 @@
 import http from '../http'
 import type { SearchReq, BackupAccount, BackupForm } from '../interface'
 import { getToken } from '@/utils/auth'
+import { useGlobalStore } from '@/store/modules/global'
+import { buildUploadRequestHeaders } from '@/store/modules/upload-request'
 
 export const listBackupAccounts = () => http.get('/backup/accounts')
 export const createBackupAccount = (data: Omit<BackupAccount, 'id'>) => http.post('/backup/accounts', data)
@@ -9,7 +11,7 @@ export const testBackupAccount = (data: BackupAccount) => http.post('/backup/acc
 export const deleteBackupAccount = (data: { id: number }) => http.post('/backup/accounts/del', data)
 
 export const createBackup = (data: BackupForm) => http.post('/backup', data)
-export const searchBackupRecords = (data: SearchReq & { type?: string; name?: string; status?: string; accountID?: number }) =>
+export const searchBackupRecords = (data: SearchReq & { type?: string; name?: string; status?: string; accountID?: number; dbInstanceID?: number; websiteID?: number }) =>
   http.post('/backup/records/search', data)
 export const deleteBackupRecord = (data: { id: number }) => http.post('/backup/records/del', data)
 
@@ -39,15 +41,21 @@ export const uploadStorageObject = (data: { accountID: number; prefix?: string; 
   return http.post('/backup/storage/upload', form, { headers: { 'Content-Type': 'multipart/form-data' } })
 }
 
-export const downloadStorageObject = async (data: BackupStorageReq) => {
-  const res = await fetch('/api/v1/backup/storage/download', {
+export const downloadStorageObject = (data: BackupStorageReq) => downloadBackupFile('storage', data)
+export const downloadBackupRecord = (id: number) => downloadBackupFile('records', { id })
+
+const downloadBackupFile = async (source: 'storage' | 'records', data: BackupStorageReq | { id: number }) => {
+  const res = await fetch(`/api/v1/backup/${source}/download`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${getToken()}`,
+      ...buildUploadRequestHeaders(`Bearer ${getToken()}`, useGlobalStore().currentNodeID),
     },
     body: JSON.stringify(data),
   })
-  if (!res.ok) throw new Error(await res.text())
+  if (!res.ok || !res.headers.has('Content-Disposition')) {
+    const error = await res.json().catch(() => ({}))
+    throw new Error(error.message || `HTTP ${res.status}`)
+  }
   return res.blob()
 }

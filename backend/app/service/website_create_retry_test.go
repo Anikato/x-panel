@@ -12,6 +12,7 @@ import (
 
 func TestWebsiteCreateCanRetryAfterDirectoryFailure(t *testing.T) {
 	setupManagedWebsiteNginx(t)
+	writeNginxFixture(t, global.CONF.Nginx.GetMainConf(), "events {}\nhttp {\n}\n")
 	dir := filepath.Join(t.TempDir(), "site")
 	if err := os.WriteFile(dir, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)

@@ -432,9 +432,7 @@
           </el-select>
         </el-form-item>
         <el-form-item v-if="certForm.provider === 'http'" :label="$t('ssl.bindWebsite')">
-          <el-select v-model="certForm.websiteID" clearable filterable style="width: 100%" :placeholder="$t('ssl.bindWebsiteHint')">
-            <el-option v-for="site in websites" :key="site.id" :label="site.primaryDomain" :value="site.id" />
-          </el-select>
+          <WebsiteSelect v-model="certForm.websiteID" clearable style="width: 100%" :placeholder="$t('ssl.bindWebsiteHint')" />
         </el-form-item>
         <el-form-item :label="$t('ssl.keyType')">
           <el-select v-model="certForm.keyType" style="width: 100%">
@@ -734,7 +732,7 @@ import {
   listCertSources, createCertSource, updateCertSource, deleteCertSource,
   syncCertSource, getCertServerSetting, updateCertServerSetting, listCertServerAccessLogs, searchSyncLogs,
 } from '@/api/modules/cert-sync'
-import { searchWebsite } from '@/api/modules/website'
+import WebsiteSelect from '@/components/website/WebsiteSelect.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type {
   Certificate, CertificateRenewalPlanItem, CertificateRenewalManagementType,
@@ -833,7 +831,6 @@ const dnsSubmitting = ref(false)
 const dnsEditMode = ref(false)
 const dnsProviders = ref<DnsProvider[]>([])
 const dnsForm = ref({ id: 0, name: '', type: '', authorization: {} as Record<string, string> })
-const websites = ref<{ id: number; primaryDomain: string }[]>([])
 
 // --- SSL 路径 ---
 const sslDirVisible = ref(false)
@@ -926,13 +923,6 @@ const loadDnsProviders = async () => {
     const res = await getDnsProviders()
     dnsProviders.value = res.data || []
   } catch { dnsProviders.value = [] }
-}
-
-const loadWebsites = async () => {
-  try {
-    const res = await searchWebsite({ page: 1, pageSize: 100 })
-    websites.value = res.data?.items || []
-  } catch { websites.value = [] }
 }
 
 const loadSSLDir = async () => {
@@ -1644,7 +1634,6 @@ onMounted(() => {
   loadAcmeAccounts()
   loadDnsAccounts()
   loadDnsProviders()
-  loadWebsites()
   loadSSLDir()
   loadCertSources()
   loadCertServerSetting()

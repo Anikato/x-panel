@@ -5,10 +5,11 @@
         <nav class="config-breadcrumb">
           <el-button link type="primary" @click="router.push('/website/websites')">{{ $t('website.title') }}</el-button>
           <span class="crumb-sep">/</span>
-          <span>{{ detail.primaryDomain || '...' }}</span>
+          <span>{{ detail.alias || detail.primaryDomain || '...' }}</span>
         </nav>
         <el-button size="small" :icon="ArrowLeft" @click="router.push('/website/websites')" />
-        <h3>{{ detail.primaryDomain || '...' }}</h3>
+        <h3>{{ detail.alias || detail.primaryDomain || '...' }}</h3>
+        <span v-if="detail.alias && detail.alias !== detail.primaryDomain">{{ detail.primaryDomain }}</span>
         <el-tag :type="detail.status === 'running' ? 'success' : 'danger'" size="small" effect="dark" round>
           {{ detail.status === 'running' ? $t('website.running') : $t('website.stopped') }}
         </el-tag>
@@ -359,6 +360,16 @@
           </el-form-item>
           <el-form-item :label="$t('website.errorLog')">
             <el-switch v-model="detail.errorLog" />
+          </el-form-item>
+          <el-form-item :label="$t('website.logRetentionDays')">
+            <el-input-number
+              v-model="detail.logRetentionDays"
+              :min="0"
+              :max="2147483647"
+              :precision="0"
+              :aria-label="$t('website.logRetentionDays')"
+            />
+            <div class="form-tip">{{ $t('website.logRetentionHint') }}</div>
           </el-form-item>
           <el-form-item>
             <el-button type="primary" @click="handleSave" :loading="saving">{{ $t('commons.save') }}</el-button>
@@ -720,6 +731,7 @@ interface WebsiteDetail {
   antiLeech: boolean
   leechReferers: string
   accessLog: boolean
+  logRetentionDays: number
   errorLog: boolean
   accessLogPath: string
   errorLogPath: string

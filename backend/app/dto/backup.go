@@ -44,31 +44,38 @@ type BackupAccountInfo struct {
 
 type BackupRecordSearch struct {
 	PageInfo
-	Type      string `json:"type"`
-	AccountID uint   `json:"accountID"`
-	Name      string `json:"name"`
-	Status    string `json:"status"`
+	WebsiteID    uint   `json:"websiteID"`
+	DBInstanceID uint   `json:"dbInstanceID"`
+	Type         string `json:"type"`
+	AccountID    uint   `json:"accountID"`
+	Name         string `json:"name"`
+	Status       string `json:"status"`
 }
 
 type BackupRecordInfo struct {
-	ID         uint      `json:"id"`
-	CreatedAt  time.Time `json:"createdAt"`
-	Type       string    `json:"type"`
-	Name       string    `json:"name"`
-	AccountID  uint      `json:"accountID"`
-	CronjobID  uint      `json:"cronjobID"`
-	FileName   string    `json:"fileName"`
-	FileDir    string    `json:"fileDir"`
-	Size       int64     `json:"size"`
-	SHA256     string    `json:"sha256"`
-	SourcePath string    `json:"sourcePath"`
-	Status     string    `json:"status"`
-	Message    string    `json:"message"`
+	ID           uint      `json:"id"`
+	CreatedAt    time.Time `json:"createdAt"`
+	Type         string    `json:"type"`
+	Name         string    `json:"name"`
+	AccountID    uint      `json:"accountID"`
+	WebsiteID    uint      `json:"websiteID"`
+	DBInstanceID uint      `json:"dbInstanceID"`
+	SnapshotID   string    `json:"snapshotID,omitempty"`
+	SnapshotPath string    `json:"snapshotPath,omitempty"`
+	CronjobID    uint      `json:"cronjobID"`
+	FileName     string    `json:"fileName"`
+	FileDir      string    `json:"fileDir"`
+	Size         int64     `json:"size"`
+	SHA256       string    `json:"sha256"`
+	SourcePath   string    `json:"sourcePath"`
+	Status       string    `json:"status"`
+	Message      string    `json:"message"`
 }
 
 type BackupCreate struct {
 	Type         string `json:"type" binding:"required"` // website / database / directory
-	Name         string `json:"name" binding:"required_without=DBInstanceID"`
+	Name         string `json:"name" binding:"required_without_all=DBInstanceID WebsiteID"`
+	WebsiteID    uint   `json:"websiteID"`
 	DBInstanceID uint   `json:"dbInstanceID"`
 	AccountID    uint   `json:"accountID" binding:"required"`
 	DBType       string `json:"dbType"`

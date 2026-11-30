@@ -25,6 +25,7 @@
           <el-table-column :label="t('backup.path')" min-width="260" show-overflow-tooltip>
             <template #default="{ row }">{{ fullRecordPath(row) || '-' }}</template>
           </el-table-column>
+          <el-table-column v-if="records.some(record => record.snapshotID)" prop="snapshotID" :label="t('backup.resticSnapshot')" min-width="140" show-overflow-tooltip />
           <el-table-column prop="sha256" label="SHA256" min-width="180" show-overflow-tooltip />
           <el-table-column prop="status" :label="t('backup.status')" width="100">
             <template #default="{ row }">
@@ -36,6 +37,7 @@
           </el-table-column>
           <el-table-column :label="t('commons.actions')" width="220">
             <template #default="{ row }">
+              <el-button v-if="row.status === 'Success'" link type="primary" @click="downloadRecord(row)">{{ t('commons.download') }}</el-button>
               <el-button link type="primary" :disabled="!row.message" @click="showBackupLog(row.message)">{{ t('cronjob.viewLog') }}</el-button>
               <el-button link type="primary" :disabled="!fullRecordPath(row)" @click="copyRecordPath(row)">{{ t('backup.copyPath') }}</el-button>
               <el-button link type="danger" @click="handleDeleteRecord(row)">{{ t('commons.delete') }}</el-button>
@@ -74,7 +76,7 @@
       <el-tab-pane label="对象文件" name="storage">
         <div class="app-toolbar storage-toolbar">
           <el-select v-model="storageAccountID" placeholder="选择备份账号" style="width: 220px" @change="loadStorageObjects">
-            <el-option v-for="a in accounts" :key="a.id" :label="a.name + ' (' + typeLabel(a.type) + ')'" :value="a.id" />
+            <el-option v-for="a in objectAccounts" :key="a.id" :label="a.name + ' (' + typeLabel(a.type) + ')'" :value="a.id" />
           </el-select>
           <el-input v-model="storagePrefix" placeholder="前缀，例如 zsxsemi/" clearable style="width: 280px" @keyup.enter="loadStorageObjects" />
           <el-button :loading="storageLoading" @click="loadStorageObjects">{{ t('commons.refresh') }}</el-button>
@@ -113,6 +115,7 @@
               <el-option :label="t('backup.typeLocal')" value="local">
                 <div class="type-option"><el-icon><FolderOpened /></el-icon><span>{{ t('backup.typeLocal') }}</span><el-text type="info" size="small">{{ t('backup.typeLocalDesc') }}</el-text></div>
               </el-option>
+              <el-option label="Restic" value="restic" />
               <el-option label="S3" value="s3">
                 <div class="type-option"><el-icon><Cloudy /></el-icon><span>S3 / MinIO</span><el-text type="info" size="small">{{ t('backup.typeS3Desc') }}</el-text></div>
               </el-option>
@@ -204,6 +207,22 @@
             </el-form-item>
           </template>
 
+          <template v-if="accountForm.type === 'restic'">
+            <el-form-item :label="t('backup.resticRepository')" required>
+              <el-input v-model="accountForm.backupPath" :disabled="editAccountMode" placeholder="https://backup.example.com/xpanel/" />
+              <div class="form-hint">{{ t('backup.resticHelp') }}</div>
+            </el-form-item>
+            <el-form-item :label="t('backup.resticPassword')" :required="!editAccountMode">
+              <el-input v-model="accountForm.credential" type="password" autocomplete="new-password" show-password />
+            </el-form-item>
+            <el-form-item :label="t('backup.resticUser')">
+              <el-input v-model="accountForm.bucket" autocomplete="off" />
+            </el-form-item>
+            <el-form-item :label="t('backup.resticHTTPPassword')">
+              <el-input v-model="accountForm.accessKey" type="password" autocomplete="new-password" show-password />
+            </el-form-item>
+          </template>
+
           <!-- WebDAV fields -->
           <template v-if="accountForm.type === 'webdav'">
             <el-form-item label="WebDAV URL" required>
@@ -244,8 +263,11 @@
             </el-radio-button>
           </el-radio-group>
         </el-form-item>
-        <el-form-item v-if="backupForm.type !== 'database'" :label="t('commons.name')" prop="name">
-          <el-input v-model="backupForm.name" :placeholder="backupForm.type === 'website' ? 'example.com' : '/data/myapp'" />
+        <el-form-item v-if="backupForm.type === 'website'" :label="t('cronjob.website')" prop="websiteID">
+          <WebsiteSelect v-if="backupDialog" v-model="backupForm.websiteID" />
+        </el-form-item>
+        <el-form-item v-if="backupForm.type === 'directory'" :label="t('commons.name')" prop="name">
+          <el-input v-model="backupForm.name" placeholder="/data/myapp" />
         </el-form-item>
         <el-form-item :label="t('backup.account')" prop="accountID">
           <el-select v-model="backupForm.accountID" style="width:100%">
@@ -284,7 +306,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, watch } from 'vue'
+import WebsiteSelect from '@/components/website/WebsiteSelect.vue'
+import { ref, computed, reactive, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
@@ -295,7 +318,7 @@ import {
   listBackupAccounts, createBackupAccount, updateBackupAccount, deleteBackupAccount,
   testBackupAccount, createBackup, searchBackupRecords, deleteBackupRecord,
   listStorageObjects, readStorageObject, saveStorageObject, deleteStorageObject,
-  uploadStorageObject, downloadStorageObject,
+  uploadStorageObject, downloadStorageObject, downloadBackupRecord,
 } from '@/api/modules/backup'
 import type { BackupStorageObject } from '@/api/modules/backup'
 import { formatDatabaseOption, listDatabaseOptions, type DatabaseOption } from '@/api/modules/database'
@@ -314,7 +337,7 @@ const tabFromQuery = () => {
 
 const typeTagMap: Record<string, string> = { local: 'success', s3: '', sftp: 'warning', webdav: 'info' }
 const typeLabel = (type: string) => {
-  const map: Record<string, string> = { local: t('backup.typeLocal'), s3: 'S3 / MinIO', sftp: 'SFTP', webdav: 'WebDAV' }
+  const map: Record<string, string> = { local: t('backup.typeLocal'), s3: 'S3 / MinIO', sftp: 'SFTP', webdav: 'WebDAV', restic: 'Restic' }
   return map[type] || type
 }
 const getVarField = (vars: string, field: string) => {
@@ -332,6 +355,7 @@ const formatSize = (size: number) => {
   return `${value.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`
 }
 const fullRecordPath = (row: BackupRecord) => {
+  if (row.snapshotID && row.snapshotPath) return `${row.snapshotID}:${row.snapshotPath}`
   if (!row.fileName) return ''
   if (!row.fileDir || row.fileDir === '.') return row.fileName
   return `${row.fileDir.replace(/\/$/, '')}/${row.fileName}`
@@ -339,6 +363,7 @@ const fullRecordPath = (row: BackupRecord) => {
 
 const accountLoading = ref(false)
 const accounts = ref<BackupAccount[]>([])
+const objectAccounts = computed(() => accounts.value.filter(account => account.type !== 'restic'))
 const accountDrawer = ref(false)
 const editAccountMode = ref(false)
 const submitting = ref(false)
@@ -378,6 +403,7 @@ const onTypeChange = (type: string) => {
   sftpPassPhrase.value = ''
   selectedMount.value = ''
   switch (type) {
+    case 'restic': accountForm.backupPath = ''; break
     case 'local': accountForm.backupPath = '/opt/xpanel/backup'; break
     case 's3': accountForm.backupPath = '/xpanel-backup'; break
     case 'sftp': accountForm.backupPath = '/data/backup'; break
@@ -392,7 +418,7 @@ const recordPager = reactive({ page: 1, pageSize: 20, total: 0 })
 
 const backupDialog = ref(false)
 const backupFormRef = ref<FormInstance>()
-const backupForm = reactive({ type: 'website', name: '', accountID: 0 as number, dbType: 'mysql', dbInstanceID: undefined as number | undefined, sourceDir: '' })
+const backupForm = reactive({ websiteID: undefined as number | undefined, type: 'website', name: '', accountID: 0 as number, dbType: 'mysql', dbInstanceID: undefined as number | undefined, sourceDir: '' })
 const databaseOptions = ref<DatabaseOption[]>([])
 const databaseLoading = ref(false)
 watch(() => [backupDialog.value, backupForm.type, backupForm.dbType], async (_, __, onCleanup) => {
@@ -410,15 +436,16 @@ watch(() => [backupDialog.value, backupForm.type, backupForm.dbType], async (_, 
   finally { if (active) databaseLoading.value = false }
 })
 
-const backupRules: FormRules = { dbInstanceID: [{ required: true, trigger: 'change', message: () => t('cronjob.dbInstancePlaceholder') }], type: [{ required: true }], name: [{ required: true, trigger: 'blur' }], accountID: [{ required: true, message: () => t('backup.selectAccount') }] }
+const backupRules: FormRules = { websiteID: [{ required: true, trigger: 'change', message: '请选择备份站点' }], dbInstanceID: [{ required: true, trigger: 'change', message: () => t('cronjob.dbInstancePlaceholder') }], type: [{ required: true }], name: [{ required: true, trigger: 'blur' }], accountID: [{ required: true, message: () => t('backup.selectAccount') }] }
 
 const loadAccounts = async () => {
   accountLoading.value = true
   try {
     const res = await listBackupAccounts()
     accounts.value = res.data || []
-    if (!storageAccountID.value && accounts.value.length > 0) {
-      storageAccountID.value = accounts.value[0].id
+    if (!objectAccounts.value.some(account => account.id === storageAccountID.value)) {
+      storageAccountID.value = objectAccounts.value[0]?.id || 0
+      storageObjects.value = []
     }
   } finally { accountLoading.value = false }
 }
@@ -436,7 +463,7 @@ const openCreateAccount = () => {
 }
 
 const openEditAccount = (row: BackupAccount) => {
-  Object.assign(accountForm, { ...row, credential: '' })
+  Object.assign(accountForm, { ...row, accessKey: '', credential: '' })
   try {
     const v = JSON.parse(row.vars || '{}')
     endpointField.value = v.endpoint || ''
@@ -517,7 +544,10 @@ const submitBackup = async () => {
       ElMessage.warning(t('cronjob.dbInstancePlaceholder'))
       return
     }
-    await createBackup({ ...backupForm, name: selected?.name ?? backupForm.name })
+    await createBackup({ ...backupForm,
+      websiteID: backupForm.type === 'website' ? backupForm.websiteID : undefined,
+      name: backupForm.type === 'website' ? '' : selected?.name ?? backupForm.name,
+    })
     ElMessage.success(t('backup.started'))
     backupDialog.value = false
   } finally { submitting.value = false }
@@ -592,10 +622,19 @@ const handleStorageUpload = async (uploadFile: any) => {
 const handleStorageDownload = async (row: BackupStorageObject) => {
   if (!storageAccountID.value) return
   const blob = await downloadStorageObject({ accountID: storageAccountID.value, path: row.path })
+  saveDownload(blob, row.name)
+}
+
+const downloadRecord = async (row: BackupRecord) => {
+  try { saveDownload(await downloadBackupRecord(row.id), row.fileName) }
+  catch (err) { ElMessage.error(String(err)) }
+}
+
+const saveDownload = (blob: Blob, name: string) => {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = row.name || 'download'
+  link.download = name || 'download'
   link.click()
   URL.revokeObjectURL(url)
 }

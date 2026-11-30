@@ -269,7 +269,7 @@ func TestSourceConfigSaveRejectsDuplicatePrimaryDomainBeforeWrite(t *testing.T) 
 	if err != nil {
 		t.Fatalf("create external site: %v", err)
 	}
-	conflict := model.Website{PrimaryDomain: "conflict.example.com", Alias: "conflict", ConfigMode: "managed"}
+	conflict := model.Website{PrimaryDomain: "conflict.example.com", Alias: "conflict", ConfigMode: "managed", Status: "running"}
 	if err := websiteService.websiteRepo.Create(&conflict); err != nil {
 		t.Fatalf("create conflicting site: %v", err)
 	}

@@ -130,8 +130,8 @@
           <el-form-item v-if="form.type === 'curl'" label="URL" prop="url">
             <el-input v-model="form.url" placeholder="https://example.com/api/ping" />
           </el-form-item>
-          <el-form-item v-if="form.type === 'website'" :label="t('cronjob.website')">
-            <el-input v-model="form.website" :placeholder="t('cronjob.websitePlaceholder')" />
+          <el-form-item v-if="form.type === 'website'" :label="t('cronjob.website')" prop="websiteID">
+            <WebsiteSelect v-if="drawerVisible" v-model="form.websiteID" />
           </el-form-item>
           <el-form-item v-if="form.type === 'database'" :label="t('cronjob.dbType')">
             <el-select v-model="form.dbType" style="width:100%" @change="handleDBTypeChange">
@@ -180,7 +180,8 @@
         <div v-if="['website','database','directory'].includes(form.type)" class="drawer-section">
           <div class="drawer-section-title">{{ t('cronjob.advancedConfig') }}</div>
           <el-form-item :label="t('cronjob.retainCopies')">
-            <el-input-number v-model="form.retainCopies" :min="1" :max="999" />
+            <el-input-number v-model="form.retainCopies" :min="resticSelected ? 0 : 1" :max="999" />
+            <div v-if="resticSelected" class="form-tip">{{ t('backup.resticRetention') }}</div>
           </el-form-item>
           <el-form-item :label="t('backup.account')">
             <el-select v-model="form.targetAccountID" style="width:100%" :placeholder="t('cronjob.localBackup')">
@@ -190,9 +191,9 @@
           </el-form-item>
           <el-form-item v-if="form.targetAccountID > 0" :label="t('cronjob.deleteLocalAfterUpload')">
             <el-switch v-model="form.deleteLocalAfterUpload" />
-            <div class="form-tip">{{ t('cronjob.deleteLocalAfterUploadHint') }}</div>
+            <div class="form-tip">{{ resticSelected && form.type !== 'database' ? t('backup.resticDirect') : t('cronjob.deleteLocalAfterUploadHint') }}</div>
           </el-form-item>
-          <el-form-item v-if="['website','directory'].includes(form.type)" :label="t('cronjob.compressFormat')">
+          <el-form-item v-if="['website','directory'].includes(form.type) && (!resticSelected || !form.deleteLocalAfterUpload || form.encryptPassword || encryptPasswordSet)" :label="t('cronjob.compressFormat')">
             <el-select v-model="form.compressFormat" style="width:100%">
               <el-option label="Gzip (.tar.gz)" value="gzip" />
               <el-option label="Zstd (.tar.zst)" value="zstd" />
@@ -266,7 +267,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, watch } from 'vue'
+import WebsiteSelect from '@/components/website/WebsiteSelect.vue'
+import { ref, computed, reactive, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { useI18n } from 'vue-i18n'
@@ -303,13 +305,15 @@ const encryptPasswordSet = ref(false)
 
 const defaultForm = () => ({
   id: 0, name: '', type: 'shell', spec: '0 2 * * *', script: '', url: '',
-  website: '', dbType: 'mysql', dbName: '', dbInstanceID: 0, sourceDir: '',
+  websiteID: undefined as number | undefined, website: '', dbType: 'mysql', dbName: '', dbInstanceID: 0, sourceDir: '',
   targetAccountID: 0, retainCopies: 7, exclusionRules: '',
   compressFormat: 'gzip', encryptPassword: '', deleteLocalAfterUpload: true,
   preCommand: '', postCommand: '', composeName: '', composeOperation: 'update',
 })
 const form = reactive(defaultForm())
+const resticSelected = computed(() => backupAccounts.value.some(a => a.id === form.targetAccountID && a.type === 'restic'))
 const rules: FormRules = {
+  websiteID: [{ required: true, message: '请选择备份站点', trigger: 'change' }],
   name: [{ required: true, message: () => t('cronjob.nameRequired'), trigger: 'blur' }],
   type: [{ required: true }],
 }
@@ -437,6 +441,7 @@ const openEdit = (row: Cronjob) => {
   Object.assign(form, { ...row })
   form.encryptPassword = ''
   encryptPasswordSet.value = row.encryptPasswordSet === true
+  form.websiteID = row.websiteID || undefined
   form.dbInstanceID = row.dbInstanceID || 0
   editMode.value = true
   parseCronToBuilder(row.spec)

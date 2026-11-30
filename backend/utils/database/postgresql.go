@@ -1,8 +1,10 @@
 package database
 
 import (
+	"bytes"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -135,19 +137,33 @@ func (c *PostgresClient) DeleteUser(username string) error {
 }
 
 func (c *PostgresClient) Backup(database, outFile string) error {
-	cmd := exec.Command("pg_dump",
-		"-h", c.Address,
-		"-p", fmt.Sprintf("%d", c.Port),
-		"-U", c.Username,
-		"-Fc",
-		"--no-owner",
-		"-f", outFile,
-		database,
-	)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", c.Password))
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s: %s", err, string(output))
+	return c.dump(database, nil, outFile)
+}
+
+func (c *PostgresClient) BackupTo(database string, out io.Writer) error {
+	return c.dump(database, out, "")
+}
+
+func (c *PostgresClient) dump(database string, out io.Writer, path string) error {
+	args := []string{"-h", c.Address, "-p", fmt.Sprint(c.Port), "-U", c.Username, "-Fc", "--no-owner"}
+	if path != "" {
+		args = append(args, "-f", path)
+	}
+	cmd := exec.Command("pg_dump", append(args, "--", database)...)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+c.Password)
+	return runDatabaseCommand(cmd, out)
+}
+
+// Keep diagnostic output separate from the dump stream, including on native client failure.
+func runDatabaseCommand(cmd *exec.Cmd, out io.Writer) error {
+	var diagnostic bytes.Buffer
+	cmd.Stdout = out
+	if out == nil {
+		cmd.Stdout = &diagnostic
+	}
+	cmd.Stderr = &diagnostic
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w: %s", cmd.Args[0], err, diagnostic.String())
 	}
 	return nil
 }

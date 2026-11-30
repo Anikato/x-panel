@@ -87,6 +87,35 @@ func runOnceDataMigrations() error {
 		return err
 	}
 
+	if !migrated("_mig_website_listeners") {
+		if err := migrateWebsiteListeners(global.DB); err != nil {
+			return err
+		}
+	}
+
+	if !migrated("_mig_backup_database_instance") {
+		err := global.DB.Transaction(func(tx *gorm.DB) error {
+			var rows []model.BackupRecord
+			err := tx.Where("type = ? AND COALESCE(db_instance_id, 0) = 0", "database").FindInBatches(&rows, 500, func(_ *gorm.DB, _ int) error {
+				for _, row := range rows {
+					if id := model.LegacyDBInstanceID(row.Name, row.FileName); id != 0 {
+						if err := tx.Model(&row).UpdateColumn("db_instance_id", id).Error; err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}).Error
+			if err != nil {
+				return err
+			}
+			return tx.Create(&model.Setting{Key: "_mig_backup_database_instance", Value: "done"}).Error
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	if !migrated("_mig_website_perf_defaults") {
 		global.DB.Exec("UPDATE websites SET gzip_enable = 1, security_headers = 1 WHERE gzip_enable = 0 AND security_headers = 0")
 		markDone("_mig_website_perf_defaults")
@@ -137,6 +166,29 @@ func migrateFleetRetirementSettings() error {
 			return nil
 		}
 		return tx.Create(&model.Setting{Key: fleetRetirementMigrationKey, Value: "done"}).Error
+	})
+}
+
+// Pin name-based jobs while domains are still unique. Existing archives and
+// running Nginx configurations keep their original paths during the upgrade.
+func migrateWebsiteListeners(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, query := range []string{
+			`UPDATE cronjobs SET website_id = (SELECT MIN(id) FROM websites WHERE primary_domain = cronjobs.website)
+			 WHERE type = 'website' AND COALESCE(website_id,0) = 0 AND
+			 (SELECT COUNT(*) FROM websites WHERE primary_domain = cronjobs.website) = 1`,
+			`UPDATE backup_records SET website_id = (SELECT MIN(id) FROM websites WHERE primary_domain = backup_records.name)
+			 WHERE type = 'website' AND COALESCE(website_id,0) = 0 AND
+			 (SELECT COUNT(*) FROM websites WHERE primary_domain = backup_records.name) = 1 AND
+			 EXISTS (SELECT 1 FROM websites WHERE primary_domain = backup_records.name AND created_at <= backup_records.created_at)`,
+			`UPDATE websites SET legacy_log_name = primary_domain`,
+			`DROP INDEX IF EXISTS idx_websites_primary_domain`,
+		} {
+			if err := tx.Exec(query).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(&model.Setting{Key: "_mig_website_listeners", Value: "done"}).Error
 	})
 }
 
