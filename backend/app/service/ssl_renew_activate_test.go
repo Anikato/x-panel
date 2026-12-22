@@ -122,19 +122,19 @@ func TestActivateCertificateConsumersSkipsUnusedHAProxyAndGOST(t *testing.T) {
 }
 
 func TestShouldRetryCertificateActivation(t *testing.T) {
-	if shouldRetryCertificateActivation(model.Certificate{Status: "applied", Message: ""}) {
+	if shouldRetryCertificateActivation(model.Certificate{Status: "applied", Message: ""}, time.Now()) {
 		t.Fatal("successful applied cert must not skip CA")
 	}
 	if !shouldRetryCertificateActivation(model.Certificate{
 		Status:  "applied",
 		Message: certificateActivationFailedPrefix + "Nginx reload: failed",
-	}) {
+	}, time.Now()) {
 		t.Fatal("activation failure must be retryable without CA")
 	}
 	if shouldRetryCertificateActivation(model.Certificate{
 		Status:  "error",
 		Message: certificateActivationFailedPrefix + "x",
-	}) {
+	}, time.Now()) {
 		t.Fatal("error status is not an activation retry")
 	}
 }
@@ -160,5 +160,61 @@ func TestAutoRenewRechecksActivationOutsideIssuanceWindow(t *testing.T) {
 	if result.Status != "applied" || result.Message != "" || !result.ExpireDate.Equal(expiry) ||
 		result.LastAutoRenewedAt == nil || !result.LastAutoRenewedAt.Equal(signedAt) {
 		t.Fatal("expected the activation warning to clear without a new issuance or renewal date change")
+	}
+}
+
+func TestActivationFailureDoesNotBlockDueRenewal(t *testing.T) {
+	for _, trigger := range []certificateRenewalTrigger{certificateRenewalManual, certificateRenewalAuto} {
+		t.Run(string(trigger), func(t *testing.T) {
+			installCertificateDatabase(t)
+			useTestCredentials(t)
+			installFakeNginx(t, true)
+			global.CONF.System.DataDir = t.TempDir()
+			// An empty account table proves we reached issuance without contacting a CA.
+			if err := global.DB.AutoMigrate(&model.AcmeAccount{}, &model.Notification{}); err != nil {
+				t.Fatal(err)
+			}
+			cert := createAppliedCertificate(t)
+			expiry := time.Now().Add(-time.Hour)
+			if trigger == certificateRenewalAuto {
+				expiry = time.Now().Add(certificateRenewBefore)
+			}
+			if err := global.DB.Model(&cert).Updates(map[string]any{
+				"auto_renew": trigger == certificateRenewalAuto, "expire_date": expiry,
+				"pem": "pem", "private_key": "key", "message": certificateActivationFailedPrefix + "expired",
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if trigger == certificateRenewalAuto {
+				AutoRenewCerts()
+			} else {
+				_ = NewICertificateService().Renew(cert.ID)
+			}
+			var stored model.Certificate
+			if err := global.DB.First(&stored, cert.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status != "error" || stored.Message != "ACME 账户不存在" {
+				t.Fatalf("renewal did not reach ACME lookup: status=%s message=%q", stored.Status, stored.Message)
+			}
+		})
+	}
+}
+
+func TestActivationFailureRenewalPlanBoundary(t *testing.T) {
+	now := time.Now()
+	cert := model.Certificate{Status: "applied", AutoRenew: true, Pem: "pem", PrivateKey: "key", Message: certificateActivationFailedPrefix + "expired"}
+	for _, tc := range []struct {
+		remaining time.Duration
+		want      string
+	}{
+		{certificateRenewBefore + time.Nanosecond, renewalPlanActivationFailed},
+		{certificateRenewBefore, renewalPlanRenewDue},
+		{0, renewalPlanExpired},
+	} {
+		cert.ExpireDate = now.Add(tc.remaining)
+		if got := buildCertificateRenewalPlanItem(cert, nil, now, time.UTC).Status; got != tc.want {
+			t.Errorf("remaining %s: got %s, want %s", tc.remaining, got, tc.want)
+		}
 	}
 }

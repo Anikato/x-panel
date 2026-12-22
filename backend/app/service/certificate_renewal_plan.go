@@ -150,7 +150,7 @@ func buildCertificateRenewalPlanItem(
 			if item.StatusMessage == "" {
 				item.StatusMessage = "最近一次申请或续签失败"
 			}
-		case shouldRetryCertificateActivation(cert):
+		case shouldRetryCertificateActivation(cert, now):
 			item.Status = renewalPlanActivationFailed
 			item.StatusMessage = cert.Message
 		case item.NextAutoRenewAt == nil:

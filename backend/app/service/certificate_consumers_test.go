@@ -232,3 +232,84 @@ func TestVerifyNginxCertificateRetainsPermanentFailure(t *testing.T) {
 		t.Fatalf("verification error=%v, probes=%d; want a single configuration failure", err, probes)
 	}
 }
+
+func TestReloadMigratesOnlyManagedLegacyCertificatePaths(t *testing.T) {
+	installCertificateConsumerDatabase(t)
+	root := filepath.Dir(installFakeNginx(t, true))
+	global.CONF.System.DataDir = t.TempDir()
+	sslDir := global.CONF.GetDefaultSSLDir()
+	cert := model.Certificate{PrimaryDomain: "*.example.com", Domains: "example.com", Status: "applied", Provider: "dns"}
+	if err := global.DB.Create(&cert).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	dir := certDirPath(sslDir, cert)
+	writeCertificateFixture(t, dir, []string{"*.example.com"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+	legacy := filepath.Join(sslDir, "certs", "example.com")
+	content := func(dir string) string {
+		return fmt.Sprintf("server {\n    # keep %s/fullchain.pem\n    ssl_certificate %s/fullchain.pem;\n    ssl_certificate_key %s/privkey.pem;\n    ssl_trusted_certificate %s/fullchain.pem;\n}\n", legacy, dir, dir, dir)
+	}
+	for _, alias := range []string{"managed", "current", "external", "custom", "excluded", "source", "stopped"} {
+		site := model.Website{Alias: alias, PrimaryDomain: alias + ".example.com", Type: "static", ConfigMode: "managed", Status: "running", SSLEnable: true, CertificateID: cert.ID}
+		switch alias {
+		case "external":
+			site.NginxConfPath = GetSiteConfPath(alias)
+		case "custom":
+			site.CustomNginx = "ssl_certificate_key " + legacy + "/privkey.pem;"
+		case "excluded":
+			site.SkipCertAdapt = true
+		case "source":
+			site.ConfigMode = "source"
+		case "stopped":
+			site.Status = "stopped"
+		}
+		if err := global.DB.Create(&site).Error; err != nil {
+			t.Fatal(err)
+		}
+		writeNginxFixture(t, GetSiteConfPath(alias), content(legacy))
+	}
+	// Old system-mode installations can have NULL paths for managed sites.
+	if err := global.DB.Model(&model.Website{}).Where("alias = ?", "managed").Update("nginx_conf_path", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(alias, want string) {
+		t.Helper()
+		data, err := os.ReadFile(GetSiteConfPath(alias))
+		if err != nil || string(data) != content(want) {
+			t.Fatalf("%s config=%s error=%v", alias, data, err)
+		}
+	}
+	ids := []uint{cert.ID}
+	// A legacy-only certificate must keep working until its first ID-based issuance.
+	if err := os.Rename(dir, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadNginxForCertificates(ids); err != nil {
+		t.Fatal(err)
+	}
+	check("managed", legacy)
+	check("current", legacy)
+	if err := os.Rename(legacy, dir); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(root, "sbin", "nginx")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadNginxForCertificates(ids); err == nil {
+		t.Fatal("expected failed config test")
+	}
+	check("managed", legacy)
+	check("current", legacy)
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadNginxForCertificates(ids); err != nil {
+		t.Fatal(err)
+	}
+	check("managed", dir)
+	check("current", dir)
+	for _, alias := range []string{"external", "custom", "excluded", "source", "stopped"} {
+		check(alias, legacy)
+	}
+}

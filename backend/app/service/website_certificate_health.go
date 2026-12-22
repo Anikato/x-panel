@@ -432,6 +432,10 @@ func (s *WebsiteService) verifyWebsiteLocalCertificate(
 	local := probeTLSEndpoint(probeCtx, address, serverName, now, ops.probe, false)
 	cancel()
 	if local.Status != "valid" && local.Status != "expiring" {
+		// A graceful reload can briefly serve the expired leaf from an old worker.
+		if local.Status == "expired" && local.FingerprintSHA256 != configured.FingerprintSHA256 {
+			return fmt.Errorf("本机 TLS 证书已过期: %w", errWebsiteCertificateFingerprintMismatch)
+		}
 		return fmt.Errorf("本机 TLS 证书不可用: %s: %s", local.Status, local.Error)
 	}
 	if configured.FingerprintSHA256 == "" || local.FingerprintSHA256 == "" || configured.FingerprintSHA256 != local.FingerprintSHA256 {

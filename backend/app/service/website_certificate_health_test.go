@@ -392,3 +392,36 @@ func TestVerifyWebsiteLocalCertificateRejectsMismatchUnavailableAndWildcardOnly(
 		t.Fatalf("wildcard-only site performed %d probes", probes)
 	}
 }
+
+func TestVerifyNginxRetriesExpiredOldWorker(t *testing.T) {
+	now := time.Now()
+	domains := []string{"verify.example.com"}
+	chain, key, fresh := writeCertificateFixture(t, t.TempDir(), domains, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+	_, _, old := writeCertificateFixture(t, t.TempDir(), domains, now.Add(-48*time.Hour), now.Add(-time.Hour))
+	path, svc := setupExternalWebsiteFixture(t, `server {
+    listen 443 ssl;
+    server_name verify.example.com;
+    ssl_certificate `+chain+`;
+    ssl_certificate_key `+key+`;
+}`)
+	site, err := svc.CreateExternalNginxSite(dto.ExternalNginxSiteCreateReq{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probes := 0
+	ops := certificateHealthOps{now: func() time.Time { return now }, probe: func(context.Context, string, string) ([]*x509.Certificate, error) {
+		probes++
+		if probes == 1 {
+			return []*x509.Certificate{old}, nil
+		}
+		return []*x509.Certificate{fresh}, nil
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err = verifyNginxCertificateWithRetry(ctx, time.Millisecond, func(ctx context.Context) error {
+		return svc.verifyWebsiteLocalCertificate(ctx, *site, ops)
+	})
+	if err != nil || probes != 2 {
+		t.Fatalf("probes=%d error=%v", probes, err)
+	}
+}

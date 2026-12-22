@@ -36,7 +36,7 @@ func refreshUpdatedCertificateConsumers(certIDs []uint) error {
 		return err
 	}
 	return refreshCertificateConsumers(targets, certificateConsumerRefreshActions{
-		ReloadNginx: reloadNginxGlobal,
+		ReloadNginx: func() error { return reloadNginxForCertificates(certIDs) },
 		VerifyNginx: func() error {
 			return verifyUpdatedNginxCertificateConsumers(certIDs)
 		},

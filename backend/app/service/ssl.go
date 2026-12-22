@@ -511,7 +511,7 @@ func (s *CertificateService) renew(id uint, trigger certificateRenewalTrigger) (
 	}
 
 	logger.Printf("[开始] 续签证书: %s", cert.PrimaryDomain)
-	if shouldRetryCertificateActivation(cert) {
+	if shouldRetryCertificateActivation(cert, time.Now()) {
 		logger.Printf("[信息] 证书已签发，正在重试服务激活，不再向 CA 申请")
 		return s.activateCertificateConsumers(id, logger)
 	}
@@ -660,8 +660,10 @@ type certificateActivationError struct {
 func (e *certificateActivationError) Error() string { return e.err.Error() }
 func (e *certificateActivationError) Unwrap() error { return e.err }
 
-func shouldRetryCertificateActivation(cert model.Certificate) bool {
-	return cert.Status == "applied" && strings.HasPrefix(cert.Message, certificateActivationFailedPrefix)
+// Once renewal is due, an old activation failure must not suppress a new order.
+func shouldRetryCertificateActivation(cert model.Certificate, now time.Time) bool {
+	return cert.Status == "applied" && strings.HasPrefix(cert.Message, certificateActivationFailedPrefix) &&
+		(cert.ExpireDate.IsZero() || cert.ExpireDate.After(now.Add(certificateRenewBefore)))
 }
 
 func (s *CertificateService) activateCertificateConsumers(id uint, logger *log.Logger) error {
@@ -1143,8 +1145,8 @@ func shouldAutoRenewCertificate(cert model.Certificate, now time.Time, renewBefo
 		!cert.ExpireDate.IsZero() && !cert.ExpireDate.After(now.Add(renewBefore))
 }
 
-func shouldRetryAutomaticCertificateActivation(cert model.Certificate) bool {
-	return cert.AutoRenew && isRenewableCertificate(cert) && shouldRetryCertificateActivation(cert)
+func shouldRetryAutomaticCertificateActivation(cert model.Certificate, now time.Time) bool {
+	return cert.AutoRenew && isRenewableCertificate(cert) && shouldRetryCertificateActivation(cert, now)
 }
 
 func (s *CertificateService) retryAutomaticCertificateActivation(id uint) error {
@@ -1157,7 +1159,7 @@ func (s *CertificateService) retryAutomaticCertificateActivation(id uint) error 
 	if err != nil {
 		return err
 	}
-	if !shouldRetryAutomaticCertificateActivation(cert) {
+	if !shouldRetryAutomaticCertificateActivation(cert, time.Now()) {
 		return nil
 	}
 	return s.activateCertificateConsumers(id, nil)
@@ -1177,7 +1179,7 @@ func AutoRenewCerts() {
 	sem := make(chan struct{}, 3) // 最多 3 个并发续签
 
 	for _, cert := range certs {
-		activationOnly := shouldRetryAutomaticCertificateActivation(cert)
+		activationOnly := shouldRetryAutomaticCertificateActivation(cert, now)
 		if !activationOnly && !shouldAutoRenewCertificate(cert, now, certificateRenewBefore) {
 			continue
 		}
